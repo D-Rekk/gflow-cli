@@ -82,7 +82,11 @@ def test_extra_launch_args_skips_headless_new_for_shell_and_headed() -> None:
     ("url", "resource_type", "expected"),
     [
         ("https://fonts.gstatic.com/s/roboto/v30/font.woff2", "font", True),
+        ("https://fonts.gstatic.com/s/materialsymbolsoutlined/v210/symbols.woff2", "font", False),
+        ("https://fonts.googleapis.com/icon?family=Material+Icons", "font", False),
         ("https://cdn.example.com/preview.mp4", "media", True),
+        ("https://storage.googleapis.com/aisandbox/clip.mp4", "media", False),
+        ("https://lh3.google.com/asb/preview", "media", False),
         ("https://www.google-analytics.com/g/collect", "fetch", True),
         ("https://region1.analytics.google.com/g/collect", "xhr", True),
         ("https://stats.g.doubleclick.net/j/collect", "script", True),

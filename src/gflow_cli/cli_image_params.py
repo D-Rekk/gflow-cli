@@ -5,6 +5,7 @@ Extracted from :mod:`gflow_cli.cli_image` to keep that module under the size gat
 
 from __future__ import annotations
 
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -15,6 +16,15 @@ from rich.table import Table
 from gflow_cli._cli_helpers import print_result_warnings, safe_path_text
 from gflow_cli.api import routes
 from gflow_cli.api.image import IMAGES_MISSING_HINT, GenerateImageRequest, ImageRef
+from gflow_cli.errors import ConfigurationError
+from gflow_cli.image_batch import (
+    MAX_PROMPT_FILE_BYTES,
+    BatchPromptItem,
+    parse_prompt_lines,
+    prompt_items_from_parsed,
+    prompt_items_from_texts,
+    read_prompt_file,
+)
 from gflow_cli.profile_store import account_locale_for
 
 if TYPE_CHECKING:
@@ -107,6 +117,36 @@ def validate_t2i_input(
         raise click.UsageError(
             msg,
         )
+
+
+def build_t2i_batch_prompts(
+    prompts: tuple[str, ...],
+    prompts_file: Path | None,
+    read_stdin: bool,
+    aspect: str,
+    model: str,
+    count: int,
+) -> tuple[BatchPromptItem, ...]:
+    """Build batch prompt items from whichever input source was given."""
+    try:
+        if prompts_file is not None:
+            parsed = read_prompt_file(prompts_file)
+            return prompt_items_from_parsed(parsed, aspect_ratio=aspect, model=model, count=count)
+        if read_stdin:
+            raw_stdin = sys.stdin.read(MAX_PROMPT_FILE_BYTES + 1)
+            if len(raw_stdin) > MAX_PROMPT_FILE_BYTES:
+                msg = (
+                    f"Standard input exceeds the maximum allowed size of "
+                    f"{MAX_PROMPT_FILE_BYTES // 1024} KiB."
+                )
+                raise click.UsageError(msg)
+            parsed = parse_prompt_lines(raw_stdin, source_label="--stdin")
+            return prompt_items_from_parsed(parsed, aspect_ratio=aspect, model=model, count=count)
+        return prompt_items_from_texts(
+            prompts, aspect_ratio=aspect, model=model, count=count, source_label="positional"
+        )
+    except ConfigurationError as exc:
+        raise click.UsageError(str(exc)) from exc
 
 
 def print_undownloaded_hint(

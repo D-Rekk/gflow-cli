@@ -25,7 +25,6 @@ import click
 import structlog
 from rich.console import Console
 from rich.markup import escape
-from rich.table import Table
 
 from gflow_cli import json_output
 from gflow_cli._cli_helpers import (
@@ -87,6 +86,7 @@ from gflow_cli.cli_image_layers import layers, svg
 from gflow_cli.cli_image_params import (
     I2I_PROJECT_TITLE,
     I2IParams,
+    build_t2i_batch_prompts,
     i2i_request,
     print_missing_images_note,
     print_t2i_summary,
@@ -119,26 +119,25 @@ from gflow_cli.image_batch import DEFAULT_COUNT as _DEFAULT_COUNT
 from gflow_cli.image_batch import DEFAULT_MODEL as _DEFAULT_MODEL
 from gflow_cli.image_batch import MAX_BATCH_PROMPTS as _MAX_BATCH_PROMPTS
 from gflow_cli.image_batch import MAX_COUNT as _MAX_COUNT
+from gflow_cli.image_batch import MIN_COUNT as _MIN_COUNT
 from gflow_cli.image_batch import (
-    MAX_PROMPT_FILE_BYTES,
     BatchPromptItem,
     parse_manifest_file,
-    parse_prompt_lines,
-    prompt_items_from_parsed,
-    prompt_items_from_texts,
-    read_prompt_file,
     render_image_batch_summary,
     resolve_exit_code,
     resolve_jitter_range,
     run_image_batch,
     run_manifest_image_batch,
 )
-from gflow_cli.image_batch import MIN_COUNT as _MIN_COUNT
 from gflow_cli.multi_tab import (
     MAX_SINGLE_PROMPT_SPLIT_COUNT,
+    apply_split_error_payload,
+    exit_if_split_error,
+    handle_split_post_download,
     resolve_tabs,
     run_single_prompt_multi_tab,
     single_prompt_client_kwargs,
+    split_partial_warning,
     tabs_option,
     validate_image_count,
 )
@@ -916,7 +915,7 @@ def t2i(  # NOSONAR
 
         return
 
-    batch_prompts = _build_t2i_batch_prompts(
+    batch_prompts = build_t2i_batch_prompts(
         prompts,
         prompts_file,
         read_stdin,
@@ -960,45 +959,6 @@ def _apply_tools_to_batch_prompts(
         )
         applied.append(replace(item, text=sent, original_prompt=original, tool=tool))
     return tuple(applied)
-
-
-def _build_t2i_batch_prompts(
-    prompts: tuple[str, ...],
-    prompts_file: Path | None,
-    read_stdin: bool,
-    aspect: str,
-    model: str,
-    count: int,
-) -> tuple[BatchPromptItem, ...]:
-    """Build batch prompt items from whichever input source was given.
-
-    Raises click.UsageError on stdin size overflow or malformed file content.
-    """
-    try:
-        if prompts_file is not None:
-            parsed = read_prompt_file(prompts_file)
-            return prompt_items_from_parsed(parsed, aspect_ratio=aspect, model=model, count=count)
-        if read_stdin:
-            raw_stdin = sys.stdin.read(MAX_PROMPT_FILE_BYTES + 1)
-            if len(raw_stdin) > MAX_PROMPT_FILE_BYTES:
-                msg = (
-                    f"Standard input exceeds the maximum allowed size of "
-                    f"{MAX_PROMPT_FILE_BYTES // 1024} KiB."
-                )
-                raise click.UsageError(
-                    msg,
-                )
-            parsed = parse_prompt_lines(raw_stdin, source_label="--stdin")
-            return prompt_items_from_parsed(parsed, aspect_ratio=aspect, model=model, count=count)
-        return prompt_items_from_texts(
-            prompts,
-            aspect_ratio=aspect,
-            model=model,
-            count=count,
-            source_label="positional",
-        )
-    except ConfigurationError as exc:
-        raise _as_usage_error(exc) from exc
 
 
 def _execute_t2i_batch(
@@ -1076,10 +1036,6 @@ def _execute_t2i_batch(
         sys.exit(exit_code)
 
 
-def _as_usage_error(exc: ConfigurationError) -> click.UsageError:
-    return click.UsageError(str(exc))
-
-
 async def _download_images(
     client: FlowApiClient,
     images: list[GeneratedImage],
@@ -1131,17 +1087,25 @@ async def _generate_verify_download(
     tabs: int = 1,
     transport: str | None = None,
     jitter_spec: str | None = None,
+    split_errors: list[Exception] | None = None,
 ) -> tuple[list[GeneratedImage], list[Path]]:
     """Generate ``count`` images, verify attribution, and download them (t2i/i2i shared tail)."""
     project_id = project.project_id
     if count > _MAX_COUNT and tabs > 1:
-        images, saved_paths, _ = await run_single_prompt_multi_tab(
+        images, saved_paths, split_err = await run_single_prompt_multi_tab(
             client=client, project=project, req=req, count=count, tabs=tabs, out=out,
             output_root=output_root, output_file=output_file, transport=transport,
             jitter_range=resolve_jitter_range(jitter_spec) if jitter_spec is not None else None,
             explicit_jitter=jitter_spec is not None, name_resolver=name_resolver,
         )
         recorder.verify_media_attribution(profile_name=profile_name, images=images)
+        handle_split_post_download(
+            client=client, recorder=recorder, profile_name=profile_name, profile_dir=profile_dir,
+            project=project, project_created=project_created, req=req, images=images,
+            saved_paths=saved_paths, split_err=split_err, operation_kind=operation_kind,
+            undownloaded=undownloaded, input_media_ids=input_media_ids,
+            split_errors=split_errors, print_hint=_print_undownloaded_hint,
+        )
         return images, saved_paths
     # Kwarg passed only when a resolver exists (#546) — duck-typed client
     # fakes in tests keep their pre-#546 signatures.
@@ -1303,6 +1267,7 @@ async def _run_t2i(
                     f"  Generating {count} image(s) ({req.model.value}, {req.aspect.value})...",
                 )
 
+            split_errors: list[Exception] = []
             images, saved_paths = await _generate_verify_download(
                 client,
                 recorder=recorder,
@@ -1320,10 +1285,13 @@ async def _run_t2i(
                 tabs=tabs,
                 transport=transport,
                 jitter_spec=jitter_spec,
+                split_errors=split_errors,
             )
+            split_err = split_errors[0] if split_errors else None
             checks = [  # #1534, #1784
                 *project.title_warnings(),
                 *saved_images_warnings(req, images, saved_paths),
+                *([split_partial_warning(split_err)] if split_err is not None else []),
             ]
 
             if output_format == OutputFormat.ID.value:
@@ -1331,14 +1299,17 @@ async def _run_t2i(
                     click.echo(img.media_name)
             elif is_json:
                 json_output.emit(
-                    json_output.image_result(
-                        command="image t2i",
-                        project_id=project.project_id,
-                        model=req.model.value,
-                        images=images,
-                        saved_paths=saved_paths,
-                        requested=count,
-                        warnings=checks,
+                    apply_split_error_payload(
+                        json_output.image_result(
+                            command="image t2i",
+                            project_id=project.project_id,
+                            model=req.model.value,
+                            images=images,
+                            saved_paths=saved_paths,
+                            requested=count,
+                            warnings=checks,
+                        ),
+                        split_err,
                     ),
                 )
             else:
@@ -1358,6 +1329,7 @@ async def _run_t2i(
                 operation_kind="t2i",
             )
             exit_if_partial(images, saved_paths)
+            exit_if_split_error(split_err)
     except Exception as exc:
         # #341: persist the failure before re-raising. A failed download already
         # left a STARTED row for `undownloaded` (#1035); this turns it FAILED.
@@ -1409,6 +1381,8 @@ _BATCH_TITLE = "gflow-cli image batch"
     ),
 )
 @browser_visibility_option()
+@headless_launch_options()
+@tabs_option()
 @click.argument(
     "manifest",
     type=click.Path(exists=True, dir_okay=False, readable=True, path_type=Path),
@@ -1475,6 +1449,7 @@ def batch(
     profile: str | None,
     tool_specs: tuple[str, ...],
     transport: str | None,
+    tabs: int | None = None,
 ) -> None:
     """Run MANIFEST (JSON or TSV) through Flow's image generator."""
     try:
@@ -1521,19 +1496,25 @@ def batch(
         console.print("  mode: [yellow]fail-fast[/yellow]")
 
     recorder = OperationRecorder.open(settings)
+    effective_tabs = resolve_tabs(tabs, settings)
     try:
-        outcomes = asyncio.run(
-            run_manifest_image_batch(
-                profile_dir=provider_dir,
-                transport=transport,
-                prompts=prompts,
-                output_dir=output_dir,
-                continue_on_error=continue_on_error,
+        batch_coro = (
+            run_image_batch(
+                profile_dir=provider_dir, transport=transport, prompts=prompts,
+                output_dir=output_dir, continue_on_error=continue_on_error,
+                project_title=_BATCH_TITLE, jitter_range=resolve_jitter_range(jitter_spec),
+                _profile_name=profile_name, _recorder=recorder, _command="image batch",
+                tabs=effective_tabs, explicit_jitter=jitter_spec is not None,
+            )
+            if effective_tabs > 1
+            else run_manifest_image_batch(
+                profile_dir=provider_dir, transport=transport, prompts=prompts,
+                output_dir=output_dir, continue_on_error=continue_on_error,
                 jitter_range=resolve_jitter_range(jitter_spec),
-                profile_name=profile_name,
-                recorder=recorder,
-            ),
+                profile_name=profile_name, recorder=recorder,
+            )
         )
+        outcomes = asyncio.run(batch_coro)
     except BatchPartialError as exc:
         # Fail-fast stop after some prompts finished: list what was saved, then the error.
         render_image_batch_summary(list(exc.partial_results), title=_BATCH_TITLE)
@@ -1875,6 +1856,8 @@ async def _run_i2i(
                 )
             project_ = project  # narrowed for the closure
 
+            split_errors: list[Exception] = []
+
             async def _generate(
                 request: GenerateImageRequest,
             ) -> tuple[list[GeneratedImage], list[Path]]:
@@ -1900,6 +1883,7 @@ async def _run_i2i(
                     ),
                     tabs=tabs,
                     transport=transport,
+                    split_errors=split_errors,
                 )
 
             local_refs = req.ref_paths  # #1534: an uploaded ref keeps no local path
@@ -1913,9 +1897,11 @@ async def _run_i2i(
                 project=project,
                 generate=_generate,
             )
+            split_err = split_errors[0] if split_errors else None
             checks = [  # #1534, #1784
                 *project.title_warnings(),
                 *saved_images_warnings(req, images, saved_paths, local_refs),
+                *([split_partial_warning(split_err)] if split_err is not None else []),
             ]
 
             if output_format == OutputFormat.ID.value:
@@ -1923,19 +1909,22 @@ async def _run_i2i(
                     click.echo(img.media_name)
             elif is_json:
                 json_output.emit(
-                    json_output.image_result(
-                        command="image i2i",
-                        project_id=project.project_id,
-                        model=req.model.value,
-                        images=images,
-                        saved_paths=saved_paths,
-                        ref_count=n_refs,
-                        requested=count,
-                        warnings=checks,
+                    apply_split_error_payload(
+                        json_output.image_result(
+                            command="image i2i",
+                            project_id=project.project_id,
+                            model=req.model.value,
+                            images=images,
+                            saved_paths=saved_paths,
+                            ref_count=n_refs,
+                            requested=count,
+                            warnings=checks,
+                        ),
+                        split_err,
                     ),
                 )
             else:
-                _print_i2i_summary(images, saved_paths)
+                print_t2i_summary(console, I2I_PROJECT_TITLE, images, saved_paths)
                 print_missing_images_note(console, count, len(images), checks)
 
             _record_generated_images_safe(
@@ -1956,6 +1945,7 @@ async def _run_i2i(
                 operation_kind="i2i",
             )
             exit_if_partial(images, saved_paths)
+            exit_if_split_error(split_err)
     except Exception as exc:
         # #341: persist the failure before re-raising. ``req`` is None when the
         # failure predates request construction (e.g. project resolution).
@@ -1974,16 +1964,3 @@ async def _run_i2i(
         raise
     finally:
         recorder.close()
-
-
-def _print_i2i_summary(images: list[GeneratedImage], saved_paths: list[Path]) -> None:
-    """Render a Rich table of generated images and where they landed."""
-    table = Table(title=I2I_PROJECT_TITLE)
-    table.add_column("media_name", overflow="fold")
-    table.add_column("seed", justify="right")
-    table.add_column("dimensions")
-    table.add_column("output_path", overflow="fold")
-    for img, path in zip(images, saved_paths, strict=False):  # a prefix when partial (#1477)
-        w, h = img.dimensions
-        table.add_row(img.media_name, str(img.seed), f"{w}x{h}", safe_path_text(path))
-    console.print(table)

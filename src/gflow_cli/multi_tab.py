@@ -24,6 +24,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import inspect
 import random
 import time
 from dataclasses import dataclass, field, replace
@@ -33,9 +34,10 @@ from typing import TYPE_CHECKING, Any, cast
 import click
 import structlog
 
+from gflow_cli import json_output
 from gflow_cli._cli_helpers import ensure_project, image_route
 from gflow_cli._multi_tab_submit import run_images_on_tab
-from gflow_cli.api.client import FlowApiClient
+from gflow_cli.api.client import FlowApiClient, validate_image_file
 from gflow_cli.api.dto import GeneratedImage, ProjectInfo
 from gflow_cli.api.generation_route import Route
 from gflow_cli.api.image import (
@@ -49,6 +51,7 @@ from gflow_cli.api.image import (
     saved_images_warnings,
 )
 from gflow_cli.api.submit_policy import BrowserVisibility
+from gflow_cli.api.transports import resolve_transport_name
 from gflow_cli.api.transports.batchexecute import UNUSUAL_ACTIVITY_REASON
 from gflow_cli.api.transports.migrated_composer import MigratedComposer
 from gflow_cli.config import Settings, get_settings
@@ -72,7 +75,9 @@ from gflow_cli.errors import (
     RateLimitError,
     RpcResponseUnavailableError,
     WafRejectionError,
+    exit_code_for,
     legacy_exit_code_for,
+    nothing_submitted,
 )
 from gflow_cli.paths import image_output_path, numbered_path
 from gflow_cli.storage import cloud_info_from_path
@@ -159,11 +164,22 @@ def multi_tab_visibility(settings: Settings) -> BrowserVisibility:
     return BrowserVisibility.HEADLESS
 
 
-def multi_tab_client_settings(base: Settings, *, tabs: int) -> Settings:
-    """Build per-run Settings with pooled tab count and lean Chromium flags enabled."""
+def _uses_direct_transport(transport: str | None) -> bool:
+    return resolve_transport_name(transport) == "direct_http"
+
+
+def multi_tab_client_settings(
+    base: Settings, *, tabs: int, transport: str | None = None
+) -> Settings:
+    """Build per-run Settings with pooled tab count and lean Chromium flags enabled.
+
+    When ``direct_http`` is active, reserve one extra page so ``client._page`` (used by
+    ``DirectHttpTransport``) is never navigated or ``about:blank``-parked by pooled UI tabs.
+    """
+    needed = tabs + 1 if tabs > 1 and _uses_direct_transport(transport) else tabs
     return base.model_copy(
         update={
-            "concurrency": max(base.concurrency, tabs),
+            "concurrency": max(base.concurrency, needed),
             "lean_browser": True,
         }
     )
@@ -174,7 +190,7 @@ def is_stop_dispatch_error(exc: BaseException) -> bool:
     if isinstance(exc, STOP_DISPATCH_ERROR_TYPES):
         return True
     if isinstance(exc, GFlowError):
-        if exc.status == 429 or exc.next_action == "reauth":
+        if exc.status in (401, 403, 429) or exc.next_action == "reauth":
             return True
         if UNUSUAL_ACTIVITY_REASON in (exc.detail or ""):
             return True
@@ -258,6 +274,7 @@ class _SharedRefUploader:
         ref_path: str,
         *,
         use_migrated_pool: bool,
+        avoid_transport_page: bool = False,
     ) -> ImageRef:
         path = Path(ref_path)
         key = await asyncio.to_thread(_file_dedup_key, path)
@@ -269,7 +286,11 @@ class _SharedRefUploader:
                 raise self._lost[key]
             try:
                 ref = await _upload_ref_once(
-                    client, project_id, path, use_migrated_pool=use_migrated_pool
+                    client,
+                    project_id,
+                    path,
+                    use_migrated_pool=use_migrated_pool,
+                    avoid_transport_page=avoid_transport_page,
                 )
             except RpcResponseUnavailableError as exc:
                 self._lost[key] = exc
@@ -278,18 +299,51 @@ class _SharedRefUploader:
             return ref
 
 
+async def _checkout_pooled_page(client: Any, *, avoid_transport_page: bool) -> Page:
+    """Check out a pooled page, skipping ``client._page`` when ``direct_http`` owns it."""
+    transport_page = getattr(client, "_page", None) if avoid_transport_page else None
+    pages = getattr(client, "_pages", ())
+    page: Page = await client._checkout_page()  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+    if transport_page is None or page is not transport_page or len(pages) <= 1:
+        return page
+    try:
+        other: Page = await client._checkout_page()  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+    finally:
+        client._checkin_page(page)  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+    return other
+
+
 async def _upload_ref_once(
-    client: Any, project_id: str, path: Path, *, use_migrated_pool: bool
+    client: Any,
+    project_id: str,
+    path: Path,
+    *,
+    use_migrated_pool: bool,
+    avoid_transport_page: bool = False,
 ) -> ImageRef:
     """Upload ``path`` once, using a pooled page on UI-only runs to avoid page contention."""
     if not use_migrated_pool:
         return cast("ImageRef", await client.upload_reference(project_id, path))
-    page: Page = await client._checkout_page()  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+    await validate_image_file(path)
+    sha256 = await asyncio.to_thread(_file_dedup_key, path)
+    page = await _checkout_pooled_page(client, avoid_transport_page=avoid_transport_page)
     try:
         composer = MigratedComposer()
-        await composer.ensure_editor_for(page, project_id, needs_classic=True)
-        media_id, display_name = await composer.upload(page, project_id, path)
-        return ImageRef(name=media_id, display_name=display_name, in_project=True)
+        with nothing_submitted():
+            surface = await composer.ensure_editor_for(page, project_id, needs_classic=True)
+            if surface == "agent_only":
+                from gflow_cli.api.transports import (  # noqa: PLC0415 - cycle
+                    agent_only_composer as agent,
+                )
+
+                raise agent.refuse_unported("image-to-image")
+            media_id, display_name = await composer.upload(page, project_id, path)
+        return ImageRef(
+            name=media_id,
+            display_name=display_name,
+            local_sha256=sha256,
+            in_project=True,
+        )
     finally:
         await _park_tab(page)
         client._checkin_page(page)  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
@@ -299,6 +353,22 @@ async def _park_tab(page: Any) -> None:
     """Park a tab back on about:blank so the next prompt starts on a clean composer."""
     with contextlib.suppress(Exception):
         await page.goto("about:blank", wait_until="commit", timeout=5_000)
+
+
+async def _download_image_compat(
+    client: Any, img: GeneratedImage, target: Path, *, output_root: Path | None
+) -> Path:
+    """Call ``client.download_image`` passing ``output_root`` when the client supports it."""
+    if output_root is not None:
+        try:
+            params = inspect.signature(client.download_image).parameters
+            if "output_root" in params:
+                return cast(
+                    "Path", await client.download_image(img, target, output_root=output_root)
+                )
+        except (TypeError, ValueError):
+            pass
+    return cast("Path", await client.download_image(img, target))
 
 
 def _uses_migrated_tab_pool(client: Any, transport: str | None, req: GenerateImageRequest) -> bool:
@@ -321,7 +391,9 @@ async def _generate_via_tab(
 ) -> list[GeneratedImage]:
     """Generate images for one request using either a pooled Playwright tab or client API."""
     if _uses_migrated_tab_pool(client, transport, req):
-        page: Page = await client._checkout_page()  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+        page = await _checkout_pooled_page(
+            client, avoid_transport_page=_uses_direct_transport(transport)
+        )
         try:
             images = await run_images_on_tab(
                 page,
@@ -395,6 +467,10 @@ def _empty_results() -> dict[int, BatchOutcome]:
     return {}
 
 
+def _empty_str_set() -> set[str]:
+    return set()
+
+
 @dataclass
 class _ParallelBatchContext:
     """Shared mutable state for one :func:`run_parallel_image_batch` run."""
@@ -415,6 +491,7 @@ class _ParallelBatchContext:
     recorder: OperationRecorder | None
     command: str
     results: dict[int, BatchOutcome] = field(default_factory=_empty_results)
+    seen_media_ids: set[str] = field(default_factory=_empty_str_set)
     stop_reason: str | None = None
 
     def trigger_stop(self, reason: str) -> None:
@@ -422,6 +499,38 @@ class _ParallelBatchContext:
             self.stop_reason = reason
             self.stop_event.set()
             logger.warning("multi_tab.stop_dispatch", reason=reason)
+
+    def claim_media_ids(
+        self, item: BatchPromptItem, images: list[GeneratedImage], elapsed_ms: int
+    ) -> BatchOutcome | None:
+        """Fail loud if a parallel tab returned a media id already claimed by another row."""
+        from gflow_cli.image_batch import BatchOutcome
+
+        for img in images:
+            if img.media_name and img.media_name in self.seen_media_ids:
+                collision = MediaAttributionError(
+                    detail=(
+                        f"Parallel batch row {item.index} received duplicate media id "
+                        f"{img.media_name!r} already attributed to another tab."
+                    )
+                )
+                logger.warning(
+                    "batch.media_attribution_collision", index=item.index, error=str(collision)
+                )
+                self.trigger_stop(type(collision).__name__)
+                return BatchOutcome(
+                    index=item.index,
+                    prompt=item,
+                    status="fail",
+                    images=list(images),
+                    error=f"{type(collision).__name__}: {collision}",
+                    elapsed_ms=elapsed_ms,
+                    **_error_fields(collision),
+                )
+        for img in images:
+            if img.media_name:
+                self.seen_media_ids.add(img.media_name)
+        return None
 
 
 async def _resolve_row_reference(
@@ -461,7 +570,11 @@ async def _resolve_row_reference(
     use_pool = _uses_migrated_tab_pool(ctx.client, ctx.transport, probe_req)
     try:
         cached = await ctx.uploader.resolve(
-            ctx.client, ctx.project_id, item.ref, use_migrated_pool=use_pool
+            ctx.client,
+            ctx.project_id,
+            item.ref,
+            use_migrated_pool=use_pool,
+            avoid_transport_page=_uses_direct_transport(ctx.transport),
         )
     except Exception as exc:  # noqa: BLE001 - per-row upload failure
         if is_stop_dispatch_error(exc):
@@ -537,10 +650,12 @@ async def _download_row_images(
                 flow_project_id=ctx.project_id,
                 flow_media_ids=started,
             )
-        exit_code = (
-            PARTIAL_RESULT_EXIT_CODE
-            if missing is not None
-            else (legacy_exit_code_for(exc) if isinstance(exc, GFlowError) else 1)
+        err_meta = _error_fields(exc)
+        err_meta["exit_code"] = (
+            PARTIAL_RESULT_EXIT_CODE if missing is not None else err_meta["exit_code"]
+        )
+        missing_ids = (
+            missing if missing is not None else [img.media_name for img in images[len(saved) :]]
         )
         return saved, BatchOutcome(
             index=item.index,
@@ -549,12 +664,12 @@ async def _download_row_images(
             saved_paths=saved,
             images=list(images),
             error=f"download failed: {type(exc).__name__}: {exc}",
-            exit_code=exit_code,
             elapsed_ms=elapsed_ms,
             partial=missing is not None,
-            missing_media_ids=missing or [],
+            missing_media_ids=missing_ids,
             route=images[0].route if images else None,
             visibility=images[0].visibility if images else None,
+            **err_meta,
         )
     return saved, None
 
@@ -654,6 +769,14 @@ async def _run_batch_item(ctx: _ParallelBatchContext, item: BatchPromptItem) -> 
     """Execute one prompt row on a tab and return its :class:`BatchOutcome`."""
     from gflow_cli.image_batch import BatchOutcome
 
+    if ctx.stop_event.is_set():
+        return BatchOutcome(
+            index=item.index,
+            prompt=item,
+            status="skipped",
+            error=f"stopped dispatching after {ctx.stop_reason}" if ctx.stop_reason else None,
+        )
+
     reference, reference_file, early = await _resolve_row_reference(ctx, item)
     if early is not None:
         return early
@@ -685,6 +808,9 @@ async def _run_batch_item(ctx: _ParallelBatchContext, item: BatchPromptItem) -> 
         return _handle_row_generation_error(ctx, item, req, mode, exc, elapsed_ms)
 
     elapsed_ms = round((time.monotonic() - started_at) * 1000)
+    dup_failure = ctx.claim_media_ids(item, images, elapsed_ms)
+    if dup_failure is not None:
+        return dup_failure
     saved, dl_failure = await _download_row_images(ctx, item, req, images, row_dir, elapsed_ms)
     if dl_failure is not None:
         if not ctx.continue_on_error:
@@ -857,7 +983,9 @@ async def run_parallel_image_batch(
         "transport": transport,
     }
     if factory is FlowApiClient:
-        client_kwargs["settings"] = multi_tab_client_settings(settings, tabs=effective_tabs)
+        client_kwargs["settings"] = multi_tab_client_settings(
+            settings, tabs=effective_tabs, transport=transport
+        )
 
     async with factory(**client_kwargs) as client:
         run_project_id, title_warnings = await ensure_project(client, project_id, project_title)
@@ -902,19 +1030,17 @@ def _chunk_output_target(
     return image_output_path(output_root, job_id=img.media_name, index=slot_index)
 
 
-def _empty_chunk_results() -> dict[int, tuple[list[GeneratedImage], list[Path]]]:
+def _empty_chunk_results() -> dict[
+    int, tuple[list[GeneratedImage], list[Path], list[GeneratedImage]]
+]:
     return {}
-
-
-def _empty_str_set() -> set[str]:
-    return set()
 
 
 def _empty_attribution_errors() -> list[MediaAttributionError]:
     return []
 
 
-def _empty_gflow_errors() -> list[GFlowError]:
+def _empty_errors() -> list[Exception]:
     return []
 
 
@@ -933,14 +1059,15 @@ class _SinglePromptSplitState:
     gate: PipelinedSubmitGate
     stop_event: asyncio.Event
     sem: asyncio.Semaphore
-    chunk_results: dict[int, tuple[list[GeneratedImage], list[Path]]] = field(
+    chunk_results: dict[int, tuple[list[GeneratedImage], list[Path], list[GeneratedImage]]] = field(
         default_factory=_empty_chunk_results
     )
     seen_ids: set[str] = field(default_factory=_empty_str_set)
     attribution_errors: list[MediaAttributionError] = field(
         default_factory=_empty_attribution_errors
     )
-    errors: list[GFlowError] = field(default_factory=_empty_gflow_errors)
+    errors: list[Exception] = field(default_factory=_empty_errors)
+    download_errors: list[Exception] = field(default_factory=_empty_errors)
 
     def _claim_unique_ids(self, imgs: list[GeneratedImage]) -> bool:
         for img in imgs:
@@ -957,6 +1084,45 @@ class _SinglePromptSplitState:
                 return False
             self.seen_ids.add(img.media_name)
         return True
+
+    async def _download_chunk(
+        self, chunk_idx: int, imgs: list[GeneratedImage], start_slot: int
+    ) -> None:
+        saved_imgs: list[GeneratedImage] = []
+        saved_paths: list[Path] = []
+        confinement = self.output_root if self.out is None else None
+        try:
+            for offset, img in enumerate(imgs):
+                target = _chunk_output_target(
+                    img=img,
+                    slot_index=start_slot + offset,
+                    total_count=self.total_count,
+                    out=self.out,
+                    output_root=self.output_root,
+                    output_file=self.output_file,
+                )
+                path = await _download_image_compat(
+                    self.client, img, target, output_root=confinement
+                )
+                saved_imgs.append(img)
+                saved_paths.append(path)
+        except Exception as exc:  # noqa: BLE001 - isolate chunk download failure; preserve saved
+            logger.warning(
+                "multi_tab.chunk_download_failed",
+                chunk=chunk_idx,
+                saved=len(saved_paths),
+                total=len(imgs),
+                error_class=type(exc).__name__,
+            )
+            self.download_errors.append(exc)
+            missing_imgs = imgs[len(saved_imgs) :]
+            self.chunk_results[chunk_idx] = (saved_imgs, saved_paths, missing_imgs)
+            return
+        except BaseException:
+            missing_imgs = imgs[len(saved_imgs) :]
+            self.chunk_results[chunk_idx] = (saved_imgs, saved_paths, missing_imgs)
+            raise
+        self.chunk_results[chunk_idx] = (saved_imgs, saved_paths, [])
 
     async def run_chunk(self, chunk_idx: int, chunk_count: int, start_slot: int) -> None:
         async with self.sem:
@@ -983,21 +1149,7 @@ class _SinglePromptSplitState:
                 return
             if not self._claim_unique_ids(imgs):
                 return
-            saved = [
-                await self.client.download_image(
-                    img,
-                    _chunk_output_target(
-                        img=img,
-                        slot_index=start_slot + offset,
-                        total_count=self.total_count,
-                        out=self.out,
-                        output_root=self.output_root,
-                        output_file=self.output_file,
-                    ),
-                )
-                for offset, img in enumerate(imgs)
-            ]
-            self.chunk_results[chunk_idx] = (imgs, saved)
+            await self._download_chunk(chunk_idx, imgs, start_slot)
 
 
 def _chunk_start_slots(chunks: tuple[int, ...]) -> list[int]:
@@ -1007,6 +1159,31 @@ def _chunk_start_slots(chunks: tuple[int, ...]) -> list[int]:
         slots.append(cursor)
         cursor += chunk_count
     return slots
+
+
+async def _dedup_split_ref_paths(
+    client: Any,
+    project_id: str,
+    req: GenerateImageRequest,
+    *,
+    transport: str | None,
+) -> GenerateImageRequest:
+    """Upload any remaining local ``ref_paths`` once before launching parallel split chunks."""
+    if not req.ref_paths or not _uses_migrated_tab_pool(client, transport, req):
+        return req
+    uploader = _SharedRefUploader()
+    avoid = _uses_direct_transport(transport)
+    uploaded: list[ImageRef] = []
+    for path in req.ref_paths:
+        ref = await uploader.resolve(
+            client,
+            project_id,
+            str(path),
+            use_migrated_pool=True,
+            avoid_transport_page=avoid,
+        )
+        uploaded.append(ref)
+    return replace(req, refs=(*req.refs, *uploaded), ref_paths=())
 
 
 async def run_single_prompt_multi_tab(
@@ -1023,12 +1200,14 @@ async def run_single_prompt_multi_tab(
     jitter_range: tuple[float, float] | None = None,
     explicit_jitter: bool = False,
     name_resolver: Callable[[str], str | None] | None = None,
-) -> tuple[list[GeneratedImage], list[Path], GFlowError | None]:
+) -> tuple[list[GeneratedImage], list[Path], Exception | None]:
     """Auto-split a single prompt with ``count > 4`` across ``tabs`` parallel 4x submits.
 
     Each tab waits and downloads its own images in parallel as soon as its submit
-    completes. If a later chunk hits a stop-dispatch error (429/WAF/auth), all
-    already in-flight chunks finish and save their images so none are lost.
+    completes. If a later chunk hits a stop-dispatch error (429/WAF/auth) or a
+    mid-download failure, all already in-flight chunks finish and save their images so
+    none are lost. Returned ``saved_paths`` is always a strict prefix of ``images`` so
+    any undownloaded images trail at ``images[len(saved_paths):]``.
     """
     chunks = split_count_chunks(count)
     effective_tabs = max(MIN_TABS, min(tabs, MAX_TABS, len(chunks)))
@@ -1038,10 +1217,13 @@ async def run_single_prompt_multi_tab(
     stop_event = asyncio.Event()
     if out is not None:
         out.mkdir(parents=True, exist_ok=True)
+    effective_req = await _dedup_split_ref_paths(
+        client, project.project_id, req, transport=transport
+    )
     state = _SinglePromptSplitState(
         client=client,
         project=project,
-        req=req,
+        req=effective_req,
         total_count=count,
         effective_tabs=effective_tabs,
         out=out,
@@ -1063,20 +1245,104 @@ async def run_single_prompt_multi_tab(
     if state.attribution_errors:
         raise state.attribution_errors[0]
 
-    all_images: list[GeneratedImage] = []
+    saved_images: list[GeneratedImage] = []
     all_saved: list[Path] = []
+    missing_images: list[GeneratedImage] = []
     for idx in range(len(chunks)):
         if idx in state.chunk_results:
-            imgs, saved = state.chunk_results[idx]
-            all_images.extend(imgs)
-            all_saved.extend(saved)
+            imgs_ok, paths_ok, imgs_miss = state.chunk_results[idx]
+            saved_images.extend(imgs_ok)
+            all_saved.extend(paths_ok)
+            missing_images.extend(imgs_miss)
 
+    all_images = [*saved_images, *missing_images]
+    first_error: Exception | None = (
+        state.download_errors[0]
+        if state.download_errors
+        else (state.errors[0] if state.errors else None)
+    )
     if not all_images:
-        if state.errors:
-            raise state.errors[0]
+        if first_error is not None:
+            raise first_error
         return [], [], None
 
-    return all_images, all_saved, (state.errors[0] if state.errors else None)
+    return all_images, all_saved, first_error
+
+
+def split_partial_warning(exc: Exception) -> dict[str, Any]:
+    """Structured result warning for a partial multi-tab split error."""
+    detail = exc.detail if isinstance(exc, GFlowError) and exc.detail else str(exc)
+    return {
+        "type": "split_partial_error",
+        "error_class": type(exc).__name__,
+        "error_type": exc.problem_type if isinstance(exc, GFlowError) else type(exc).__name__,
+        "next_action": exc.next_action if isinstance(exc, GFlowError) else None,
+        "message": f"Multi-tab split stopped early after {type(exc).__name__}: {detail}",
+    }
+
+
+def apply_split_error_payload(payload: dict[str, Any], exc: Exception | None) -> dict[str, Any]:
+    """Attach structured ``error`` metadata to a partial split JSON receipt."""
+    if exc is None:
+        return payload
+    if isinstance(exc, GFlowError):
+        return {**payload, "error": json_output.error_payload(exc)["error"]}
+    return {**payload, "error": {"type": type(exc).__name__, "message": str(exc)}}
+
+
+def exit_if_split_error(exc: Exception | None) -> None:
+    """Exit non-zero after printing/recording a partial multi-tab split error."""
+    if exc is None:
+        return
+    raise SystemExit(exit_code_for(exc) if isinstance(exc, GFlowError) else 1)
+
+
+def handle_split_post_download(
+    *,
+    client: Any,
+    recorder: OperationRecorder,
+    profile_name: str,
+    profile_dir: Path,
+    project: ProjectInfo,
+    project_created: bool,
+    req: GenerateImageRequest,
+    images: list[GeneratedImage],
+    saved_paths: list[Path],
+    split_err: Exception | None,
+    operation_kind: str,
+    undownloaded: list[str],
+    input_media_ids: Any,
+    split_errors: list[Exception] | None,
+    print_hint: Callable[[Any, str, str, list[str]], None],
+) -> None:
+    """Apply single-tab partial/undownloaded accounting to a multi-tab split result."""
+    if len(saved_paths) < len(images):
+        missing = [img.media_name for img in images[len(saved_paths) :]]
+        if saved_paths:
+            print_hint(client, profile_name, project.project_id, missing)
+            return
+        undownloaded.extend(
+            record_undownloaded_images_safe(
+                recorder,
+                logger=logger,
+                profile_name=profile_name,
+                profile_dir=profile_dir,
+                project=project,
+                project_created=project_created,
+                request=req,
+                images=images,
+                saved_paths=saved_paths,
+                input_media_ids=list(input_media_ids),
+                operation_kind=operation_kind,
+            )
+        )
+        print_hint(client, profile_name, project.project_id, undownloaded)
+        if split_err is not None:
+            raise split_err
+        msg = "image download failed after generation"
+        raise RuntimeError(msg)
+    if split_err is not None and split_errors is not None:
+        split_errors.append(split_err)
 
 
 def batch_run_json_payload(
@@ -1203,5 +1469,7 @@ def single_prompt_client_kwargs(
     if tabs > 1:
         effective = min(tabs, len(split_count_chunks(count)))
         kwargs["visibility"] = multi_tab_visibility(settings)
-        kwargs["settings"] = multi_tab_client_settings(settings, tabs=effective)
+        kwargs["settings"] = multi_tab_client_settings(
+            settings, tabs=effective, transport=transport
+        )
     return kwargs

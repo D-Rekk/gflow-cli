@@ -23,17 +23,21 @@ from gflow_cli.errors import (
     AuthExpiredError,
     ContentPolicyError,
     MediaAttributionError,
+    NetworkError,
     RateLimitError,
     TransportTimeoutError,
     WafRejectionError,
+    WireFormatError,
 )
 from gflow_cli.image_batch import BatchPromptItem
 from gflow_cli.multi_tab import (
     DEFAULT_TAB_STAGGER_RANGE,
     PipelinedSubmitGate,
+    _checkout_pooled_page,
     _DispatchStopped,
     batch_run_json_payload,
     is_stop_dispatch_error,
+    multi_tab_client_settings,
     multi_tab_visibility,
     resolve_tab_stagger_range,
     resolve_tabs,
@@ -97,6 +101,10 @@ def test_resolve_tabs_and_stagger_and_visibility() -> None:
         (RateLimitError(detail="slow down", status=429), True),
         (WafRejectionError(detail="PUBLIC_ERROR_UNUSUAL_ACTIVITY"), True),
         (AuthExpiredError(detail="expired"), True),
+        (WireFormatError(detail="HTTP 401", status=401), True),
+        (WireFormatError(detail="HTTP 403", status=403), True),
+        (WireFormatError(detail="HTTP 429", status=429), True),
+        (WireFormatError(detail="HTTP 500", status=500), False),
         (ContentPolicyError(detail="unsafe"), False),
     ],
 )
@@ -805,3 +813,201 @@ def test_status_wire_baseline_read_false_rejects_foreign_tile_fallback() -> None
         assert wire._is_this_runs(mine) is True  # noqa: SLF001
     finally:
         loop.close()
+
+
+@pytest.mark.asyncio
+async def test_checkout_pooled_page_avoids_direct_transport_page() -> None:
+    assert multi_tab_client_settings(Settings(), tabs=3, transport="ui_automation").concurrency == 3
+    assert multi_tab_client_settings(Settings(), tabs=3, transport="direct_http").concurrency == 4
+    assert multi_tab_client_settings(Settings(), tabs=3, transport=None).concurrency == 4
+
+    p0, p1, p2 = object(), object(), object()
+    q: asyncio.Queue[Any] = asyncio.Queue(maxsize=3)
+    for p in (p0, p1, p2):
+        q.put_nowait(p)
+
+    class _FakePoolClient:
+        _page = p0
+        _pages = [p0, p1, p2]
+
+        async def _checkout_page(self) -> Any:
+            return await q.get()
+
+        def _checkin_page(self, page: Any) -> None:
+            q.put_nowait(page)
+
+    client = _FakePoolClient()
+    chosen = await _checkout_pooled_page(client, avoid_transport_page=True)
+    assert chosen is p1
+    client._checkin_page(chosen)
+    assert q.qsize() == 3
+
+
+@pytest.mark.asyncio
+async def test_run_parallel_batch_detects_cross_tab_duplicate_media_id_without_recorder(
+    tmp_path: Path,
+) -> None:
+    async def on_generate(_pid: str, req: GenerateImageRequest) -> list[GeneratedImage]:
+        await asyncio.sleep(0.01)
+        return [_img("same-media-id", req.prompt)]
+
+    prompts = (
+        BatchPromptItem(
+            text="a", aspect_ratio="1:1", model="nano3", count=1, output_filename="p0", index=0
+        ),
+        BatchPromptItem(
+            text="b", aspect_ratio="1:1", model="nano3", count=1, output_filename="p1", index=1
+        ),
+    )
+    outcomes = await run_parallel_image_batch(
+        profile_dir=tmp_path,
+        transport="ui_automation",
+        prompts=prompts,
+        output_dir=tmp_path / "out",
+        continue_on_error=True,
+        project_title="test",
+        tabs=2,
+        client_factory=lambda **_kw: _FakeBatchClient(on_generate=on_generate),
+        jitter_range=(0.0, 0.0),
+        explicit_jitter=True,
+    )
+    statuses = sorted(o.status for o in outcomes)
+    assert statuses == ["fail", "ok"]
+    failed = next(o for o in outcomes if o.status == "fail")
+    assert "MediaAttributionError" in (failed.error or "")
+
+
+@pytest.mark.asyncio
+async def test_single_prompt_split_mid_download_failure_preserves_saved_and_prefix_order(
+    tmp_path: Path,
+) -> None:
+    seq = 0
+
+    async def on_generate(_pid: str, req: GenerateImageRequest) -> list[GeneratedImage]:
+        nonlocal seq
+        out = []
+        for _ in range(req.count):
+            seq += 1
+            out.append(_img(f"m-{seq}", req.prompt))
+        return out
+
+    class _FlakyDownloadClient(_FakeBatchClient):
+        async def download_image(self, img: GeneratedImage, target: Path) -> Path:
+            if img.media_name in {"m-6", "m-7", "m-8"}:
+                raise NetworkError(detail="CDN reset")
+            return await super().download_image(img, target)
+
+    client = _FlakyDownloadClient(on_generate=on_generate)
+    req = GenerateImageRequest(prompt="mug", aspect=Aspect.SQUARE, model=Model.from_cli("nano3"))
+    images, saved, first_err = await run_single_prompt_multi_tab(
+        client=client,
+        project=ProjectInfo(project_id="proj-1", title="t"),
+        req=req,
+        count=8,
+        tabs=2,
+        out=tmp_path / "out",
+        output_root=tmp_path / "out",
+        output_file=None,
+        transport="ui_automation",
+        jitter_range=(0.0, 0.0),
+        explicit_jitter=True,
+    )
+    assert len(images) == 8
+    assert len(saved) == 5
+    # Saved images must form a strict prefix matching saved_paths; missing trail behind.
+    assert [img.media_name for img in images[len(saved) :]] == ["m-6", "m-7", "m-8"]
+    assert all(p.is_file() for p in saved)
+    assert isinstance(first_err, NetworkError)
+
+
+def test_cli_t2i_split_partial_rate_limit_emits_saved_json_and_exits_nonzero(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    saved_file = tmp_path / "m1.png"
+    saved_file.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 9000)
+
+    async def fake_split(**_kw: Any) -> tuple[list[GeneratedImage], list[Path], Exception | None]:
+        return (
+            [_img("m1", "hero")],
+            [saved_file],
+            RateLimitError(detail="429 too many requests", status=429),
+        )
+
+    class _FakeClient:
+        visibility = BrowserVisibility.HEADLESS
+
+        def __init__(self, **_kw: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> _FakeClient:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+    class _FakeRecorder:
+        def verify_media_attribution(self, **_kw: Any) -> None:
+            return None
+
+        def record_generated_images(self, **_kw: Any) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr("gflow_cli.cli_image.FlowApiClient", _FakeClient)
+    monkeypatch.setattr("gflow_cli.cli_image.run_single_prompt_multi_tab", fake_split)
+    monkeypatch.setattr(
+        "gflow_cli.cli_image._resolve_project",
+        AsyncMock(return_value=(ProjectInfo(project_id="proj-1", title="t"), False)),
+    )
+    monkeypatch.setattr("gflow_cli.cli_image.OperationRecorder.open", lambda _s: _FakeRecorder())
+    monkeypatch.setattr("gflow_cli.cli_image._make_provider_dir", lambda _name: tmp_path)
+    monkeypatch.setattr("gflow_cli.cli_image._resolve_profile", lambda _p: "ultra")
+
+    runner = CliRunner()
+    res = runner.invoke(
+        cli,
+        ["image", "t2i", "hero", "--count", "8", "--tabs", "2", "--project", "proj-1", "--json"],
+    )
+    assert res.exit_code == 4, res.output
+    data = json.loads(res.output)
+    assert data["count"] == 1
+    assert data["images"][0]["media_name"] == "m1"
+    assert data["error"]["class"] == "RateLimitError"
+    assert data["error"]["next_action"] == "retry_after"
+    assert any(w["type"] == "split_partial_error" for w in data["warnings"])
+
+
+def test_cli_image_batch_tabs_and_run_config_json_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from gflow_cli.image_batch import BatchOutcome
+
+    manifest = tmp_path / "prompts.json"
+    manifest.write_text(json.dumps([{"text": "a"}, {"text": "b"}]), encoding="utf-8")
+    calls: list[dict[str, Any]] = []
+
+    async def fake_run_image_batch(**kwargs: Any) -> list[BatchOutcome]:
+        calls.append(kwargs)
+        return [
+            BatchOutcome(index=p.index, prompt=p, status="ok", images=[_img(f"m-{p.index}")])
+            for p in kwargs["prompts"]
+        ]
+
+    monkeypatch.setattr("gflow_cli.cli_image.run_image_batch", fake_run_image_batch)
+    monkeypatch.setattr("gflow_cli.cli_image._make_provider_dir", lambda _name: tmp_path)
+    monkeypatch.setattr("gflow_cli.cli_image._resolve_profile", lambda _p: "ultra")
+
+    runner = CliRunner()
+    res = runner.invoke(cli, ["image", "batch", str(manifest), "--tabs", "3"])
+    assert res.exit_code == 0, res.output
+    assert calls[0]["tabs"] == 3
+
+    bad_cfg = tmp_path / "bad.json"
+    bad_cfg.write_text(json.dumps({"unknown_key": 1, "prompts": [{"text": "x"}]}), encoding="utf-8")
+    res_bad = runner.invoke(cli, ["run", "--config", str(bad_cfg), "--json"])
+    assert res_bad.exit_code != 0
+    err_data = json.loads(res_bad.output)
+    assert err_data["status"] == "fail"
+    assert err_data["error"]["class"] == "ConfigurationError"

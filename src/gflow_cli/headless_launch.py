@@ -67,8 +67,15 @@ _PROTECTED_HOST_SUFFIXES: tuple[str, ...] = (
     "aisandbox-pa.googleapis.com",
     "flow-content.google",
     "lh3.googleusercontent.com",
+    "lh3.google.com",
+    "storage.googleapis.com",
     "accounts.google.com",
 )
+
+#: Font URL substrings required for Angular Material <mat-icon> ligatures in Flow's UI.
+#: Blocking these expands 24px icons into wide English text ("arrow_forward") and can
+#: break layout/hit-testing in pre-submit button gates.
+_REQUIRED_ICON_FONT_TOKENS: tuple[str, ...] = ("materialsymbols", "materialicons")
 
 
 def resolve_headless_identity(
@@ -149,6 +156,10 @@ def should_block_static_request(url: str, resource_type: str) -> bool:
         return True
     if resource_type not in _BLOCKED_RESOURCE_TYPES:
         return False
+    if resource_type == "font":
+        compact = "".join(ch for ch in f"{parsed.path}{parsed.query}".lower() if ch.isalnum())
+        if any(token in compact for token in _REQUIRED_ICON_FONT_TOKENS):
+            return False
     return not any(_host_matches(host, protected) for protected in _PROTECTED_HOST_SUFFIXES)
 
 

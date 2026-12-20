@@ -19,7 +19,7 @@ import json
 import sys
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, NoReturn, cast
 
 import click
 from rich.console import Console
@@ -402,6 +402,14 @@ def _print_run_header(
         console.print("  mode: [yellow]fail-fast[/yellow]")
 
 
+def _fail_config_error(exc: ConfigurationError, *, as_json: bool) -> NoReturn:
+    if as_json:
+        json_output.emit(json_output.error_payload(exc))
+    else:
+        console.print(f"[red]Config error:[/red] {escape(str(exc))}")
+    sys.exit(resolve_exit_code(exc))
+
+
 def _emit_run_result(
     *,
     outcomes: list[BatchOutcome],
@@ -512,8 +520,7 @@ def run(
         cfg = BatchConfig.from_json_path(config_path)
         _check_transport_gated(cfg.transport)
     except ConfigurationError as e:
-        console.print(f"[red]Config error:[/red] {escape(str(e))}")
-        sys.exit(resolve_exit_code(e))
+        _fail_config_error(e, as_json=as_json)
 
     profile_name = _resolve_profile(profile or cfg.profile)
     provider_dir = _make_provider_dir(profile_name)
@@ -542,8 +549,7 @@ def run(
             err = ConfigurationError(
                 detail="--resume needs the run's project: pass --project <id> or set 'project'"
             )
-            console.print(f"[red]Config error:[/red] {escape(err.detail)}")
-            sys.exit(resolve_exit_code(err))
+            _fail_config_error(err, as_json=as_json)
         resumed = _resumed_rows(cfg.prompts, output_dir, project_id, profile_name)
         if not as_json:
             console.print(f"  resume: [dim]{len(resumed)} row(s) already made[/dim]")
