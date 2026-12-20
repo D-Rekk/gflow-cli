@@ -90,7 +90,6 @@ from gflow_cli.browser_manager import (
     disable_features_args,
     disable_translate_offer,
     hide_offscreen_window_on_macos,
-    launch_browser_identity,
     profile_in_use_error,
     raise_if_sandbox_unavailable,
     window_position_args,
@@ -106,6 +105,11 @@ from gflow_cli.errors import (
 )
 from gflow_cli.errors import (
     WafRejectionError as WafRejectionError,  # read here by scripts/dev/spike_patchright.py
+)
+from gflow_cli.headless_launch import (
+    extra_launch_args,
+    install_static_asset_blocker,
+    resolve_headless_identity,
 )
 from gflow_cli.profile_lease import ProfileLease
 from gflow_cli.profile_store import refuse_if_account_mismatch
@@ -233,6 +237,11 @@ class FlowApiClient(CharacterSurface, AccountBootstrap):
         ``CHROME_BINARY`` reaches generation (``executable_path``) and a profile
         without one keeps the ``channel`` it always had.
         """
+        identity = resolve_headless_identity(
+            self.profile_dir,
+            headless=self.headless,
+            headless_mode=self.settings.headless_mode,
+        )
         kwargs: JsonObject = {
             "user_data_dir": str(self.profile_dir),
             "headless": self.headless,
@@ -241,7 +250,7 @@ class FlowApiClient(CharacterSurface, AccountBootstrap):
             "extra_http_headers": {"Accept-Language": "en-US,en;q=0.9"},
             # CHROME_BINARY names the browser when the user has Chromium, Helium, Brave or
             # Vivaldi; otherwise this is the profile's channel ("chrome" or nothing).
-            **launch_browser_identity(self.profile_dir),
+            **identity,
             "ignore_default_args": [
                 "--enable-automation",
                 "--no-sandbox",
@@ -265,6 +274,13 @@ class FlowApiClient(CharacterSurface, AccountBootstrap):
                 "--disable-dev-shm-usage",
                 *window_position_args(self.settings.browser_window_position),
                 *disable_features_args(),
+                *extra_launch_args(
+                    headless=self.headless,
+                    headless_mode=self.settings.headless_mode,
+                    lean_browser=self.settings.lean_browser,
+                    channel=identity.get("channel"),
+                    executable_path=identity.get("executable_path"),
+                ),
             ],
             **browser_proxy_kwargs(self.settings.browser_proxy),
         }
@@ -510,6 +526,8 @@ class FlowApiClient(CharacterSurface, AccountBootstrap):
         await self._context.add_init_script(
             "Object.defineProperty(navigator,'webdriver',{get:()=>undefined})",
         )
+        if self.settings.block_static_assets:
+            await install_static_asset_blocker(self._context)
         # issue #222: log whether the headed context loaded the Flow session
         # cookie and, if not (macOS can't decrypt the on-disk store), seed it
         # from the pre-launch snapshot.

@@ -57,12 +57,10 @@ from gflow_cli._cli_helpers import (
     upscale_visibility,
     validate_t2i_flags,
 )
-from gflow_cli.api import routes
 from gflow_cli.api.client import FlowApiClient
 from gflow_cli.api.dto import ProjectInfo
 from gflow_cli.api.generation_route import Route
 from gflow_cli.api.image import (
-    IMAGES_MISSING_HINT,
     AgentInstruction,
     Aspect,
     GenerateImageRequest,
@@ -90,8 +88,11 @@ from gflow_cli.cli_image_params import (
     I2I_PROJECT_TITLE,
     I2IParams,
     i2i_request,
+    print_missing_images_note,
+    print_t2i_summary,
     validate_t2i_input,
 )
+from gflow_cli.cli_image_params import print_undownloaded_hint as _print_undownloaded_hint
 from gflow_cli.cli_image_upload import upload
 from gflow_cli.config import Settings, UiMode, get_settings, parse_jitter_range
 from gflow_cli.data.models import AssetKind, OperationKind
@@ -110,27 +111,14 @@ from gflow_cli.errors import (
     DataStoreError,
     GFlowError,
 )
-from gflow_cli.image_batch import (
-    ALLOWED_ASPECT_RATIOS as _ALLOWED_ASPECT_RATIOS,
-)
-from gflow_cli.image_batch import (
-    ALLOWED_MODELS as _ALLOWED_MODELS,
-)
-from gflow_cli.image_batch import (
-    DEFAULT_ASPECT_RATIO as _DEFAULT_ASPECT_RATIO,
-)
-from gflow_cli.image_batch import (
-    DEFAULT_COUNT as _DEFAULT_COUNT,
-)
-from gflow_cli.image_batch import (
-    DEFAULT_MODEL as _DEFAULT_MODEL,
-)
-from gflow_cli.image_batch import (
-    MAX_BATCH_PROMPTS as _MAX_BATCH_PROMPTS,
-)
-from gflow_cli.image_batch import (
-    MAX_COUNT as _MAX_COUNT,
-)
+from gflow_cli.headless_launch import headless_launch_options
+from gflow_cli.image_batch import ALLOWED_ASPECT_RATIOS as _ALLOWED_ASPECT_RATIOS
+from gflow_cli.image_batch import ALLOWED_MODELS as _ALLOWED_MODELS
+from gflow_cli.image_batch import DEFAULT_ASPECT_RATIO as _DEFAULT_ASPECT_RATIO
+from gflow_cli.image_batch import DEFAULT_COUNT as _DEFAULT_COUNT
+from gflow_cli.image_batch import DEFAULT_MODEL as _DEFAULT_MODEL
+from gflow_cli.image_batch import MAX_BATCH_PROMPTS as _MAX_BATCH_PROMPTS
+from gflow_cli.image_batch import MAX_COUNT as _MAX_COUNT
 from gflow_cli.image_batch import (
     MAX_PROMPT_FILE_BYTES,
     BatchPromptItem,
@@ -145,11 +133,16 @@ from gflow_cli.image_batch import (
     run_image_batch,
     run_manifest_image_batch,
 )
-from gflow_cli.image_batch import (
-    MIN_COUNT as _MIN_COUNT,
+from gflow_cli.image_batch import MIN_COUNT as _MIN_COUNT
+from gflow_cli.multi_tab import (
+    MAX_SINGLE_PROMPT_SPLIT_COUNT,
+    resolve_tabs,
+    run_single_prompt_multi_tab,
+    single_prompt_client_kwargs,
+    tabs_option,
+    validate_image_count,
 )
 from gflow_cli.paths import image_output_path, numbered_path, resolve_batch_output_dir
-from gflow_cli.profile_store import account_locale_for
 from gflow_cli.refresh_resolver import (
     _build_name_resolver as _build_name_resolver,  # pyright: ignore[reportPrivateUsage]
 )
@@ -697,6 +690,8 @@ _ui_mode_option = click.option(
     ),
 )
 @browser_visibility_option()
+@headless_launch_options()
+@tabs_option()
 @click.argument("prompts", nargs=-1, required=False, callback=refuse_image_prompts)
 @click.option(
     "--prompts-file",
@@ -742,8 +737,11 @@ _ui_mode_option = click.option(
     "count",
     default=_DEFAULT_COUNT,
     show_default=True,
-    type=click.IntRange(_MIN_COUNT, _MAX_COUNT),
-    help=f"How many images to generate ({_MIN_COUNT}-{_MAX_COUNT}).",
+    type=click.IntRange(_MIN_COUNT, MAX_SINGLE_PROMPT_SPLIT_COUNT),
+    help=(
+        f"Images to generate ({_MIN_COUNT}-{_MAX_COUNT} per tab; "
+        f"up to {MAX_SINGLE_PROMPT_SPLIT_COUNT} with --tabs)."
+    ),
 )
 @click.option(
     "--out",
@@ -807,10 +805,18 @@ def t2i(  # NOSONAR
     as_json: bool,
     instructions: tuple[str, ...],
     output_format: str = "table",
+    tabs: int | None = None,
 ) -> None:
     """Generate image(s) from one or more text prompts."""
     is_multi_prompt = len(prompts) > 1 or prompts_file is not None or read_stdin
     validate_t2i_input(prompts, prompts_file, read_stdin)
+    effective_tabs = resolve_tabs(tabs)
+    validate_image_count(
+        count=count,
+        effective_tabs=effective_tabs,
+        provider=provider,
+        is_multi_prompt=is_multi_prompt,
+    )
     if provider.lower() == "gemini":
         refuse_gemini_options(
             profile=profile,
@@ -870,6 +876,9 @@ def t2i(  # NOSONAR
         project_id = default_project(project_id, project_name, profile_name)
         provider_dir = _make_provider_dir(profile_name)
         settings = get_settings()
+        t2i_tab_kw: dict[str, Any] = (
+            {"tabs": effective_tabs, "jitter_spec": jitter_spec} if effective_tabs > 1 else {}
+        )
         run_with_handlers(
             lambda: _run_t2i(
                 profile_name=profile_name,
@@ -878,7 +887,7 @@ def t2i(  # NOSONAR
                     prompt=prompt,
                     aspect=Aspect.from_cli(aspect),
                     model=Model.from_cli(model),
-                    count=count,
+                    count=min(count, _MAX_COUNT),
                     reference_entities=tuple(reference_entities),
                     reference_entity_names=tuple(reference_entity_names),
                     original_prompt=None,
@@ -898,6 +907,7 @@ def t2i(  # NOSONAR
                 as_json=as_json,
                 output_format=output_format,
                 tool_specs=tool_specs,
+                **t2i_tab_kw,
             ),
             cli_command="image t2i",
             as_json=as_json or output_format == OutputFormat.JSON.value,
@@ -925,6 +935,7 @@ def t2i(  # NOSONAR
         project_id,
         project_name,
         tool_specs,
+        effective_tabs,
     )
 
 
@@ -1001,6 +1012,7 @@ def _execute_t2i_batch(
     project_id: str | None = None,
     project_name: str | None = None,
     tool_specs: tuple[str, ...] = (),
+    tabs: int = 1,
 ) -> None:
     """Run a multi-prompt t2i batch and print the summary table.
 
@@ -1032,6 +1044,9 @@ def _execute_t2i_batch(
         project_name = project_name.strip()
     recorder = OperationRecorder.open(settings)
     title_warnings: list[dict[str, str]] = []  # #1804
+    batch_tab_kw: dict[str, Any] = (
+        {"tabs": tabs, "explicit_jitter": jitter_spec is not None} if tabs > 1 else {}
+    )
     try:
         outcomes = asyncio.run(
             run_image_batch(
@@ -1047,6 +1062,7 @@ def _execute_t2i_batch(
                 _command="image t2i",
                 project_id=project_id,
                 warning_sink=title_warnings,
+                **batch_tab_kw,
             ),
         )
     except BaseException:
@@ -1112,16 +1128,21 @@ async def _generate_verify_download(
     undownloaded: list[str],
     input_media_ids: Sequence[str] = (),
     name_resolver: Callable[[str], str | None] | None = None,
+    tabs: int = 1,
+    transport: str | None = None,
+    jitter_spec: str | None = None,
 ) -> tuple[list[GeneratedImage], list[Path]]:
-    """Generate ``count`` images, verify attribution, and download them (t2i/i2i shared tail).
-
-    #1035: when the download fails, the images Flow returned are recorded as a
-    STARTED operation and their ids land in ``undownloaded``; the caller's failure
-    funnel passes them on so that row ends FAILED. Generation and attribution
-    errors raise before the download and keep their own path.
-    #1477: with some files saved, it returns a partial result (``saved_paths`` short).
-    """
+    """Generate ``count`` images, verify attribution, and download them (t2i/i2i shared tail)."""
     project_id = project.project_id
+    if count > _MAX_COUNT and tabs > 1:
+        images, saved_paths, _ = await run_single_prompt_multi_tab(
+            client=client, project=project, req=req, count=count, tabs=tabs, out=out,
+            output_root=output_root, output_file=output_file, transport=transport,
+            jitter_range=resolve_jitter_range(jitter_spec) if jitter_spec is not None else None,
+            explicit_jitter=jitter_spec is not None, name_resolver=name_resolver,
+        )
+        recorder.verify_media_attribution(profile_name=profile_name, images=images)
+        return images, saved_paths
     # Kwarg passed only when a resolver exists (#546) — duck-typed client
     # fakes in tests keep their pre-#546 signatures.
     resolver_kw: dict[str, Any] = {} if name_resolver is None else {"name_resolver": name_resolver}
@@ -1168,32 +1189,6 @@ async def _generate_verify_download(
         _print_undownloaded_hint(client, profile_name, project_id, undownloaded)
         raise
     return images, saved_paths
-
-
-def _print_undownloaded_hint(
-    client: FlowApiClient, profile_name: str, project_id: str, media_ids: list[str]
-) -> None:
-    """Tell the user where the generated images still are (#1035). stderr only.
-
-    Media ids and the project URL only, never ``fife_url`` (a signed URL). The URL
-    is on the host this run's image was generated on; the page is already parked,
-    so its URL cannot say.
-    """
-    try:
-        url = routes.project_editor_url_or_none(account_locale_for(profile_name), project_id)
-        if url is not None and getattr(client.transport, "last_image_route", None) == "migrated":
-            from gflow_cli.api.transports.migrated_composer import MIGRATED_PROJECT_URL
-
-            url = MIGRATED_PROJECT_URL.format(project_id=project_id)
-    except Exception:  # noqa: BLE001 - a hint must never replace the real error
-        url = None
-    click.echo(
-        f"Flow generated {len(media_ids)} image(s), but the download failed. They are "
-        "still in the Flow project, and `gflow data list images` keeps their ids.",
-        err=True,
-    )
-    click.echo(f"  media id(s): {', '.join(media_ids)}", err=True)
-    click.echo(f"  project: {url or project_id}", err=True)
 
 
 def _record_generated_images_safe(
@@ -1264,6 +1259,8 @@ async def _run_t2i(
     as_json: bool = False,
     output_format: str = "table",
     tool_specs: tuple[str, ...] = (),
+    tabs: int = 1,
+    jitter_spec: str | None = None,
 ) -> None:
     settings = get_settings()
     recorder = OperationRecorder.open(settings)
@@ -1272,11 +1269,17 @@ async def _run_t2i(
     is_json = as_json or output_format == OutputFormat.JSON.value
     quiet_output = is_json or output_format == OutputFormat.ID.value
     try:
+        t2i_vis = client_visibility(settings, (image_route(req, transport=transport),))
         async with FlowApiClient(
-            profile_dir=profile_dir,
-            visibility=client_visibility(settings, (image_route(req, transport=transport),)),
-            transport=transport,
-            out_dir=out if out is not None else output_root,
+            **single_prompt_client_kwargs(
+                profile_dir=profile_dir,
+                default_visibility=t2i_vis,
+                settings=settings,
+                transport=transport,
+                out_dir=out if out is not None else output_root,
+                count=count,
+                tabs=tabs,
+            )
         ) as client:
             effective_title = project_name or slugify_project_name(req.prompt, prefix="gflow-t2i")
             project, project_created = await _resolve_project(
@@ -1314,6 +1317,9 @@ async def _run_t2i(
                 output_file=output_file,
                 operation_kind="t2i",
                 undownloaded=undownloaded,
+                tabs=tabs,
+                transport=transport,
+                jitter_spec=jitter_spec,
             )
             checks = [  # #1534, #1784
                 *project.title_warnings(),
@@ -1336,8 +1342,8 @@ async def _run_t2i(
                     ),
                 )
             else:
-                _print_t2i_summary(images, saved_paths)
-                _print_missing_images_note(count, len(images), checks)
+                print_t2i_summary(console, _T2I_PROJECT_TITLE, images, saved_paths)
+                print_missing_images_note(console, count, len(images), checks)
 
             _record_generated_images_safe(
                 recorder,
@@ -1370,26 +1376,6 @@ async def _run_t2i(
         raise
     finally:
         recorder.close()
-
-
-def _print_missing_images_note(requested: int, returned: int, warnings: list[Any]) -> None:
-    """Lines under the table: fewer images than requested (#1489), result checks (#1534)."""
-    if returned < requested:
-        console.print(f"{returned} of {requested} images returned. {IMAGES_MISSING_HINT}")
-    print_result_warnings(console, warnings)
-
-
-def _print_t2i_summary(images: list[GeneratedImage], saved_paths: list[Path]) -> None:
-    """Render a Rich table of generated images and where they landed."""
-    table = Table(title=_T2I_PROJECT_TITLE)
-    table.add_column("media_name", overflow="fold")
-    table.add_column("seed", justify="right")
-    table.add_column("dimensions")
-    table.add_column("output_path", overflow="fold")
-    for img, path in zip(images, saved_paths, strict=False):  # a prefix when partial (#1477)
-        w, h = img.dimensions
-        table.add_row(img.media_name, str(img.seed), f"{w}x{h}", safe_path_text(path))
-    console.print(table)
 
 
 # ---------------------------------------------------------------------------
@@ -1588,6 +1574,8 @@ def batch(
     ),
 )
 @browser_visibility_option()
+@headless_launch_options()
+@tabs_option()
 @click.argument("prompt", callback=refuse_image_prompts)
 @click.option(
     "--ref",
@@ -1621,8 +1609,11 @@ def batch(
     "count",
     default=1,
     show_default=True,
-    type=click.IntRange(1, 4),
-    help="How many images to generate (1-4).",
+    type=click.IntRange(1, MAX_SINGLE_PROMPT_SPLIT_COUNT),
+    help=(
+        f"Images to generate (1-4 per tab; "
+        f"up to {MAX_SINGLE_PROMPT_SPLIT_COUNT} with --tabs)."
+    ),
 )
 @click.option(
     "--out",
@@ -1683,8 +1674,13 @@ def i2i(  # NOSONAR
     provider: str,
     resolution: str | None,
     output_format: str = "table",
+    tabs: int | None = None,
 ) -> None:
     """Generate image(s) from PROMPT + reference image(s) (image-to-image)."""
+    effective_tabs = resolve_tabs(tabs)
+    validate_image_count(
+        count=count, effective_tabs=effective_tabs, provider=provider, is_multi_prompt=False
+    )
     if ui_mode == UiMode.CLASSIC.value and instructions:
         msg = "--ui-mode classic is incompatible with -i (instructions need the agentic UI)."
         raise click.UsageError(msg)
@@ -1776,6 +1772,7 @@ def i2i(  # NOSONAR
             as_json=as_json,
             output_format=output_format,
             tool_specs=tool_specs,
+            **({"tabs": effective_tabs} if effective_tabs > 1 else {}),
         ),
         cli_command="image i2i",
         as_json=is_json,
@@ -1816,6 +1813,7 @@ async def _run_i2i(
     as_json: bool = False,
     output_format: str = "table",
     tool_specs: tuple[str, ...] = (),
+    tabs: int = 1,
 ) -> None:
     refuse_provider_media(
         [ref.name for ref in params.classified_refs if isinstance(ref, ImageRef)],
@@ -1830,12 +1828,14 @@ async def _run_i2i(
     quiet_output = is_json or output_format == OutputFormat.ID.value
     try:
         async with FlowApiClient(
-            profile_dir=profile_dir,
-            visibility=_planned_i2i_visibility(
-                settings, params, profile_name, project_id, transport
-            ),
-            transport=transport,
-            out_dir=out if out is not None else output_root,
+            **single_prompt_client_kwargs(
+                profile_dir=profile_dir,
+                default_visibility=_planned_i2i_visibility(
+                    settings, params, profile_name, project_id, transport
+                ),
+                settings=settings, transport=transport,
+                out_dir=out if out is not None else output_root, count=count, tabs=tabs,
+            )
         ) as client:
             effective_title = project_name or slugify_project_name(
                 params.prompt, prefix="gflow-i2i"
@@ -1898,6 +1898,8 @@ async def _run_i2i(
                     name_resolver=wire_refresh_resolver(
                         client, profile_name=profile_name, project_id=project_.project_id
                     ),
+                    tabs=tabs,
+                    transport=transport,
                 )
 
             local_refs = req.ref_paths  # #1534: an uploaded ref keeps no local path
@@ -1934,7 +1936,7 @@ async def _run_i2i(
                 )
             else:
                 _print_i2i_summary(images, saved_paths)
-                _print_missing_images_note(count, len(images), checks)
+                print_missing_images_note(console, count, len(images), checks)
 
             _record_generated_images_safe(
                 recorder,

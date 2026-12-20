@@ -7,13 +7,21 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import click
+from rich.table import Table
 
-from gflow_cli.api.image import GenerateImageRequest, ImageRef
+from gflow_cli._cli_helpers import print_result_warnings, safe_path_text
+from gflow_cli.api import routes
+from gflow_cli.api.image import IMAGES_MISSING_HINT, GenerateImageRequest, ImageRef
+from gflow_cli.profile_store import account_locale_for
 
 if TYPE_CHECKING:
+    from rich.console import Console
+
+    from gflow_cli.api.client import FlowApiClient
+    from gflow_cli.api.dto import GeneratedImage
     from gflow_cli.api.image import (
         AgentInstruction,
         Aspect,
@@ -99,3 +107,50 @@ def validate_t2i_input(
         raise click.UsageError(
             msg,
         )
+
+
+def print_undownloaded_hint(
+    client: FlowApiClient, profile_name: str, project_id: str, media_ids: list[str]
+) -> None:
+    """Tell the user where the generated images still are (#1035). stderr only."""
+    try:
+        url = routes.project_editor_url_or_none(account_locale_for(profile_name), project_id)
+        if url is not None and getattr(client.transport, "last_image_route", None) == "migrated":
+            from gflow_cli.api.transports.migrated_composer import (  # noqa: PLC0415
+                MIGRATED_PROJECT_URL,
+            )
+
+            url = MIGRATED_PROJECT_URL.format(project_id=project_id)
+    except Exception:  # noqa: BLE001 - a hint must never replace the real error
+        url = None
+    click.echo(
+        f"Flow generated {len(media_ids)} image(s), but the download failed. They are "
+        "still in the Flow project, and `gflow data list images` keeps their ids.",
+        err=True,
+    )
+    click.echo(f"  media id(s): {', '.join(media_ids)}", err=True)
+    click.echo(f"  project: {url or project_id}", err=True)
+
+
+def print_missing_images_note(
+    console: Console, requested: int, returned: int, warnings: list[Any]
+) -> None:
+    """Lines under the table: fewer images than requested (#1489), result checks (#1534)."""
+    if returned < requested:
+        console.print(f"{returned} of {requested} images returned. {IMAGES_MISSING_HINT}")
+    print_result_warnings(console, warnings)
+
+
+def print_t2i_summary(
+    console: Console, title: str, images: list[GeneratedImage], saved_paths: list[Path]
+) -> None:
+    """Render a Rich table of generated images and where they landed."""
+    table = Table(title=title)
+    table.add_column("media_name", overflow="fold")
+    table.add_column("seed", justify="right")
+    table.add_column("dimensions")
+    table.add_column("output_path", overflow="fold")
+    for img, path in zip(images, saved_paths, strict=False):
+        w, h = img.dimensions
+        table.add_row(img.media_name, str(img.seed), f"{w}x{h}", safe_path_text(path))
+    console.print(table)

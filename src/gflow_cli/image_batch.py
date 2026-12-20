@@ -32,6 +32,7 @@ from gflow_cli.api.image import (
     Aspect,
     GenerateImageRequest,
     ImageRef,
+    ImageResolution,
     Model,
     aspect_choices,
     describe_result_warning,
@@ -175,6 +176,8 @@ class BatchPromptItem:
     tool: AppliedTool | None = None
     ref: str | None = None
     reference_entity: str | None = None
+    resolution: str | None = None
+    output_dir: str | None = None
 
 
 _BATCH_REF = re.compile(r"batch:(0|[1-9][0-9]*)", re.ASCII)
@@ -272,6 +275,14 @@ class BatchOutcome:
     images: list[GeneratedImage] = field(default_factory=lambda: [])
     # #1534: the saved-file checks (aspect, echoed reference, tiny file); shown on the row.
     warnings: list[dict[str, Any]] = field(default_factory=lambda: [])
+    error_type: str | None = None
+    next_action: str | None = None
+    charged: str | None = None
+    route: str | None = None
+    visibility: str | None = None
+    elapsed_ms: int | None = None
+    partial: bool = False
+    missing_media_ids: list[str] = field(default_factory=lambda: [])
 
 
 def resolve_exit_code(exc: GFlowError) -> int:
@@ -366,8 +377,33 @@ def read_prompt_file(path: Path) -> tuple[ParsedPromptLine, ...]:
 
 
 _ALLOWED_PROMPT_KEYS: frozenset[str] = frozenset(
-    {"text", "aspect_ratio", "model", "count", "output_filename", "ref", "reference_entity"},
+    {
+        "text",
+        "aspect_ratio",
+        "model",
+        "count",
+        "output_filename",
+        "ref",
+        "reference_entity",
+        "resolution",
+        "output_dir",
+    },
 )
+
+
+def _parse_optional_row_extras(p: dict[str, Any], idx: int) -> tuple[str | None, str | None]:
+    """Validate optional per-row ``resolution`` and ``output_dir`` fields."""
+    resolution = p.get("resolution")
+    if resolution is not None:
+        if not isinstance(resolution, str) or resolution.strip().lower() not in ("1k", "2k"):
+            msg = f"prompts[{idx}].resolution must be '1k' or '2k'."
+            raise ConfigurationError(msg)
+        resolution = resolution.strip().lower()
+    row_out = p.get("output_dir")
+    if row_out is not None and (not isinstance(row_out, str) or not row_out.strip()):
+        msg = f"prompts[{idx}].output_dir must be a non-empty string."
+        raise ConfigurationError(msg)
+    return resolution, row_out
 
 
 def parse_batch_item_dict(p: dict[str, Any], idx: int) -> BatchPromptItem:
@@ -449,6 +485,7 @@ def parse_batch_item_dict(p: dict[str, Any], idx: int) -> BatchPromptItem:
                 "`gflow image i2i --ref <media id>`."
             )
             raise ConfigurationError(msg)
+    resolution, row_output_dir = _parse_optional_row_extras(p, idx)
     return BatchPromptItem(
         text=text_raw,
         aspect_ratio=aspect_ratio,
@@ -458,6 +495,8 @@ def parse_batch_item_dict(p: dict[str, Any], idx: int) -> BatchPromptItem:
         index=idx,
         ref=ref,
         reference_entity=reference_entity,
+        resolution=resolution,
+        output_dir=row_output_dir,
     )
 
 
@@ -567,6 +606,12 @@ def _row_error(exc: GFlowError) -> str:
     return error
 
 
+def _row_output_dir(item: BatchPromptItem, default_dir: Path) -> Path:
+    target = Path(item.output_dir) if item.output_dir else default_dir
+    target.mkdir(parents=True, exist_ok=True)
+    return target
+
+
 async def run_one_image_prompt(
     *,
     client: Any,
@@ -604,7 +649,9 @@ async def run_one_image_prompt(
         # once), referenced in place. Never a `local_path`: that fallback would
         # re-upload a duplicate (#913).
         refs=(reference,) if reference is not None else (),
+        resolution=ImageResolution.from_cli(item.resolution),
     )
+    row_dir = _row_output_dir(item, output_dir)
     stem = item.output_filename or f"prompt_{idx}"
     mode = OperationKind.I2I if req.refs else OperationKind.T2I
 
@@ -647,12 +694,15 @@ async def run_one_image_prompt(
             status="fail",
             error=_row_error(exc),
             exit_code=legacy_exit_code_for(exc),
+            error_type=exc.problem_type,
+            next_action=exc.next_action,
+            charged=exc.charged,
         )
 
     saved: list[Path] = []
     try:
         for img_idx, img in enumerate(images):
-            target = output_dir / f"{stem}_{img_idx}.png"
+            target = row_dir / f"{stem}_{img_idx}.png"
             saved.append(await client.download_image(img, target))
     except BaseException as exc:
         # The images exist in Flow; only the local copy failed. Report the row as failed
@@ -798,8 +848,11 @@ async def run_image_batch(
     project_id: str | None = None,
     resumed: dict[int, BatchOutcome] | None = None,
     warning_sink: list[dict[str, str]] | None = None,
+    tabs: int = 1,
+    explicit_jitter: bool = False,
+    resolved_project_sink: list[str] | None = None,
 ) -> list[BatchOutcome]:
-    """Run prompts sequentially through one FlowApiClient session.
+    """Run prompts sequentially (``tabs=1``) or in parallel across ``tabs`` tabs.
 
     Rows run in dependency order (``order_batch_rows``) but keep their own index for
     file names and results, which are returned in file order. A row whose ``batch:N``
@@ -813,6 +866,65 @@ async def run_image_batch(
 
     ``warning_sink`` collects the result warnings of creating the project (#1804).
     """
+    if tabs > 1:
+        from gflow_cli.multi_tab import run_parallel_image_batch  # noqa: PLC0415
+
+        return await run_parallel_image_batch(
+            profile_dir=profile_dir,
+            transport=transport,
+            prompts=prompts,
+            output_dir=output_dir,
+            continue_on_error=continue_on_error,
+            project_title=project_title,
+            tabs=tabs,
+            client_factory=client_factory,
+            jitter_range=jitter_range,
+            explicit_jitter=explicit_jitter,
+            _profile_name=_profile_name,
+            _recorder=_recorder,
+            _command=_command,
+            project_id=project_id,
+            resumed=resumed,
+            warning_sink=warning_sink,
+            resolved_project_sink=resolved_project_sink,
+        )
+    return await _run_sequential_image_batch(
+        profile_dir=profile_dir,
+        transport=transport,
+        prompts=prompts,
+        output_dir=output_dir,
+        continue_on_error=continue_on_error,
+        project_title=project_title,
+        client_factory=client_factory,
+        jitter_range=jitter_range,
+        _profile_name=_profile_name,
+        _recorder=_recorder,
+        _command=_command,
+        project_id=project_id,
+        resumed=resumed,
+        warning_sink=warning_sink,
+        resolved_project_sink=resolved_project_sink,
+    )
+
+
+async def _run_sequential_image_batch(
+    *,
+    profile_dir: Path,
+    transport: str | None,
+    prompts: tuple[BatchPromptItem, ...],
+    output_dir: Path,
+    continue_on_error: bool,
+    project_title: str,
+    client_factory: Callable[..., Any] | None = None,
+    jitter_range: tuple[float, float] | None = None,
+    _profile_name: str | None = None,
+    _recorder: OperationRecorder | None = None,
+    _command: str,
+    project_id: str | None = None,
+    resumed: dict[int, BatchOutcome] | None = None,
+    warning_sink: list[dict[str, str]] | None = None,
+    resolved_project_sink: list[str] | None = None,
+) -> list[BatchOutcome]:
     results: dict[int, BatchOutcome] = {}
     # One upload per distinct local file per run (one run, one project).
     uploads: dict[str, ImageRef] = {}
@@ -915,6 +1027,7 @@ async def run_image_batch(
         jitter_range=jitter_range,
         project_id=project_id,
         warning_sink=sink,
+        resolved_project_sink=resolved_project_sink,
     )
     return sorted(outcomes, key=lambda outcome: outcome.index)
 
@@ -933,6 +1046,7 @@ async def run_sequential_batch(
     jitter_range: tuple[float, float] | None = None,
     project_id: str | None = None,
     warning_sink: list[dict[str, str]] | None = None,
+    resolved_project_sink: list[str] | None = None,
 ) -> list[BatchOutcome]:
     """Generic sequential orchestrator for Flow API batches.
 
@@ -957,6 +1071,8 @@ async def run_sequential_batch(
         run_project_id, title_warnings = await ensure_project(client, project_id, project_title)
         if warning_sink is not None:
             warning_sink.extend(title_warnings)
+        if resolved_project_sink is not None:
+            resolved_project_sink.append(run_project_id)
         for idx, item in enumerate(items):
             if idx > 0 and jitter_range and jitter_range[1] > 0:
                 delay = random.uniform(*jitter_range)  # noqa: S311 - pacing, not crypto

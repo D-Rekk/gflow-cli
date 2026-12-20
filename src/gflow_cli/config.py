@@ -650,6 +650,41 @@ class Settings(BaseSettings):
             "Override via GFLOW_CLI_BROWSER_VISIBILITY."
         ),
     )
+    tabs: int | None = Field(
+        default=None,
+        ge=1,
+        le=8,
+        description=(
+            "Default parallel browser tabs for multi-tab image generation (1-8). "
+            "Unset keeps single-tab mode unless --tabs/-j is passed. "
+            "Override via GFLOW_CLI_TABS."
+        ),
+    )
+    headless_mode: Literal["chrome", "chromium_headless_shell"] = Field(
+        default="chrome",
+        description=(
+            "Headless browser binary mode: 'chrome' (default; full Google Chrome with "
+            "--headless=new for Chrome profiles) or 'chromium_headless_shell' (opt-in "
+            "lightweight Playwright headless shell for a separate internal-Chromium profile). "
+            "Override via GFLOW_CLI_HEADLESS_MODE."
+        ),
+    )
+    lean_browser: bool = Field(
+        default=False,
+        description=(
+            "Pass lean Chromium launch flags (including --headless=new in headless Chrome "
+            "mode) to reduce per-tab overhead without disabling required Flow features. "
+            "Automatically enabled for multi-tab runs. Override via GFLOW_CLI_LEAN_BROWSER."
+        ),
+    )
+    block_static_assets: bool = Field(
+        default=False,
+        description=(
+            "Opt-in lightweight blocking of non-essential static assets (fonts, media "
+            "previews, third-party analytics) to reduce memory/network load across tabs. "
+            "Override via GFLOW_CLI_BLOCK_STATIC_ASSETS."
+        ),
+    )
     headless: bool = Field(
         default=False,
         description=(

@@ -25,6 +25,7 @@ import click
 from rich.console import Console
 from rich.markup import escape
 
+from gflow_cli import json_output
 from gflow_cli._cli_helpers import (
     _FLOW_ID_RE,
     _make_provider_dir,
@@ -32,17 +33,19 @@ from gflow_cli._cli_helpers import (
     _validate_project_id,
     browser_visibility_option,
     default_project,
+    output_format_option,
     print_result_warnings,
     spends_credits,
 )
 from gflow_cli.api.client import FlowApiClient, validate_image_file
 from gflow_cli.api.dto import GeneratedImage
 from gflow_cli.api.transports import EXPERIMENTAL_TRANSPORTS
-from gflow_cli.config import get_settings
+from gflow_cli.config import get_settings, parse_jitter_range
 from gflow_cli.data.recorder import OperationRecorder
 from gflow_cli.data.repository import DataRepository
 from gflow_cli.data.store import DataStore
-from gflow_cli.errors import ConfigurationError, DataStoreError
+from gflow_cli.errors import ConfigurationError, DataStoreError, active_exit_code
+from gflow_cli.headless_launch import headless_launch_options
 from gflow_cli.image_batch import (
     MAX_PROMPTS,
     MIN_PROMPTS,
@@ -53,7 +56,14 @@ from gflow_cli.image_batch import (
     parse_batch_item_dict,
     render_image_batch_summary,
     resolve_exit_code,
+    resolve_jitter_range,
     run_image_batch,
+)
+from gflow_cli.multi_tab import (
+    batch_run_json_payload,
+    multi_tab_visibility,
+    resolve_tabs,
+    tabs_option,
 )
 from gflow_cli.paths import resolve_batch_output_dir
 
@@ -324,8 +334,12 @@ async def _run_batch(
     project_id: str | None = None,
     resumed: dict[int, BatchOutcome] | None = None,
     warning_sink: list[dict[str, str]] | None = None,
+    tabs: int = 1,
+    jitter_range: tuple[float, float] | None = None,
+    explicit_jitter: bool = False,
+    resolved_project_sink: list[str] | None = None,
 ) -> list[BatchOutcome]:
-    """Run ``prompts`` sequentially through ONE FlowApiClient session.
+    """Run ``prompts`` sequentially or across ``tabs`` parallel tabs in ONE FlowApiClient session.
 
     Per AUDIT_E1 D.2: a single ``async with FlowApiClient(...)`` block
     wraps the whole loop so the browser/page/project context persists
@@ -340,14 +354,77 @@ async def _run_batch(
         continue_on_error=continue_on_error,
         project_title="gflow-cli run",
         client_factory=FlowApiClient,
+        jitter_range=jitter_range,
         _profile_name=profile_name,
         _recorder=recorder,
         _command="run",
         project_id=project_id,
         resumed=resumed,
         warning_sink=warning_sink,
+        tabs=tabs,
+        explicit_jitter=explicit_jitter,
+        resolved_project_sink=resolved_project_sink,
     )
     return outcomes
+
+
+def _validate_run_jitter(
+    _ctx: click.Context, param: click.Parameter, value: str | None
+) -> str | None:
+    if value is not None:
+        try:
+            parse_jitter_range(value)
+        except ValueError as exc:
+            raise click.BadParameter(str(exc), param=param) from None
+    return value
+
+
+def _print_run_header(
+    *,
+    profile_name: str,
+    transport: str | None,
+    prompt_count: int,
+    output_dir: Path,
+    project_id: str | None,
+    continue_on_error: bool,
+    effective_tabs: int,
+) -> None:
+    tabs_note = f" · tabs=[bold]{effective_tabs}[/bold]" if effective_tabs > 1 else ""
+    console.print(
+        f"\n[bold]gflow run[/bold] · profile=[bold]{profile_name}[/bold] "
+        f"· transport=[bold]{transport or '(default)'}[/bold] "
+        f"· {prompt_count} prompt(s){tabs_note}",
+    )
+    console.print(f"  output_dir: [dim]{output_dir}[/dim]")
+    if project_id:
+        console.print(f"  project: [dim]{project_id}[/dim] [dim](existing)[/dim]")
+    if not continue_on_error:
+        console.print("  mode: [yellow]fail-fast[/yellow]")
+
+
+def _emit_run_result(
+    *,
+    outcomes: list[BatchOutcome],
+    title_warnings: list[dict[str, str]],
+    as_json: bool,
+    resolved_project: str | None,
+    effective_tabs: int,
+) -> int:
+    if as_json:
+        settings = get_settings()
+        visibility = multi_tab_visibility(settings).value if effective_tabs > 1 else None
+        json_output.emit(
+            batch_run_json_payload(
+                outcomes=outcomes,
+                project_id=resolved_project,
+                tabs=effective_tabs,
+                visibility=visibility,
+            )
+        )
+        return active_exit_code(max((o.exit_code for o in outcomes), default=0))
+    exit_code = render_image_batch_summary(outcomes, title="gflow run")
+    print_result_warnings(console, title_warnings)
+    return exit_code
 
 
 # ---------------------------------------------------------------------------
@@ -358,6 +435,18 @@ async def _run_batch(
 @spends_credits(True)
 @click.command("run")
 @browser_visibility_option()
+@headless_launch_options()
+@tabs_option()
+@click.option(
+    "--jitter",
+    "jitter_spec",
+    default=None,
+    callback=_validate_run_jitter,
+    help=(
+        "Pause between prompt submissions: 'MIN-MAX' seconds, a single number for 0-N, "
+        "or 0 to disable. Multi-tab defaults to 1.5-3.0s; single-tab defaults to 0.5-1.5s."
+    ),
+)
 @click.option(
     "--config",
     "config_path",
@@ -406,6 +495,7 @@ async def _run_batch(
         "in place. Needs --project or a config 'project'."
     ),
 )
+@output_format_option(allow_id=False)
 def run(
     config_path: Path,
     output_dir_override: Path | None,
@@ -413,8 +503,11 @@ def run(
     project_id: str | None,
     continue_on_error: bool,
     resume: bool,
+    tabs: int | None = None,
+    jitter_spec: str | None = None,
+    as_json: bool = False,
 ) -> None:
-    """Execute a JSON-described batch of image generations sequentially."""
+    """Execute a JSON-described batch of image generations (single or multi-tab)."""
     try:
         cfg = BatchConfig.from_json_path(config_path)
         _check_transport_gated(cfg.transport)
@@ -425,23 +518,24 @@ def run(
     profile_name = _resolve_profile(profile or cfg.profile)
     provider_dir = _make_provider_dir(profile_name)
     settings = get_settings()
+    effective_tabs = resolve_tabs(tabs, settings)
+    jitter_range = resolve_jitter_range(jitter_spec) if jitter_spec is not None else None
     output_dir = resolve_batch_output_dir(
         cli_override=output_dir_override,
         config_value=cfg.output_dir,
         output_root=settings.output_dir,
     )
-
-    console.print(
-        f"\n[bold]gflow run[/bold] · profile=[bold]{profile_name}[/bold] "
-        f"· transport=[bold]{cfg.transport or '(default)'}[/bold] "
-        f"· {len(cfg.prompts)} prompt(s)",
-    )
-    console.print(f"  output_dir: [dim]{output_dir}[/dim]")
     project_id = default_project(project_id or cfg.project, None, profile_name)
-    if project_id:
-        console.print(f"  project: [dim]{project_id}[/dim] [dim](existing)[/dim]")
-    if not continue_on_error:
-        console.print("  mode: [yellow]fail-fast[/yellow]")
+    if not as_json:
+        _print_run_header(
+            profile_name=profile_name,
+            transport=cfg.transport,
+            prompt_count=len(cfg.prompts),
+            output_dir=output_dir,
+            project_id=project_id,
+            continue_on_error=continue_on_error,
+            effective_tabs=effective_tabs,
+        )
     resumed: dict[int, BatchOutcome] = {}
     if resume:
         if not project_id:
@@ -451,10 +545,12 @@ def run(
             console.print(f"[red]Config error:[/red] {escape(err.detail)}")
             sys.exit(resolve_exit_code(err))
         resumed = _resumed_rows(cfg.prompts, output_dir, project_id, profile_name)
-        console.print(f"  resume: [dim]{len(resumed)} row(s) already made[/dim]")
+        if not as_json:
+            console.print(f"  resume: [dim]{len(resumed)} row(s) already made[/dim]")
 
     recorder = OperationRecorder.open(settings)
     title_warnings: list[dict[str, str]] = []  # #1804
+    resolved_projects: list[str] = []
     try:
         outcomes = asyncio.run(
             _run_batch(
@@ -468,14 +564,25 @@ def run(
                 project_id=project_id,
                 resumed=resumed,
                 warning_sink=title_warnings,
+                tabs=effective_tabs,
+                jitter_range=jitter_range,
+                explicit_jitter=jitter_spec is not None,
+                resolved_project_sink=resolved_projects,
             ),
         )
     except BaseException:
-        print_result_warnings(console, title_warnings)  # #1820: the batch raised; keep them
+        if not as_json:
+            print_result_warnings(console, title_warnings)  # #1820: the batch raised; keep them
         raise
     finally:
         recorder.close()
-    exit_code = render_image_batch_summary(outcomes, title="gflow run")
-    print_result_warnings(console, title_warnings)
+    resolved_project = resolved_projects[0] if resolved_projects else project_id
+    exit_code = _emit_run_result(
+        outcomes=outcomes,
+        title_warnings=title_warnings,
+        as_json=as_json,
+        resolved_project=resolved_project,
+        effective_tabs=effective_tabs,
+    )
     if exit_code != 0:
         sys.exit(exit_code)
