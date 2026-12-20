@@ -24,7 +24,7 @@ from gflow_cli.errors import ConfigurationError
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from playwright.async_api import BrowserContext
+    from playwright.async_api import BrowserContext, Page
 
 log = structlog.get_logger(__name__)
 
@@ -182,6 +182,29 @@ async def install_static_asset_blocker(
 
     async def _uninstall() -> None:
         await context.unroute("**/*", _route_handler)
+
+    return _uninstall
+
+
+async def install_static_asset_blocker_on_page(
+    page: Page,
+) -> Callable[[], Awaitable[None]]:
+    """Attach the static-asset route blocker to a single ``page`` (used for CDP attach)."""
+
+    async def _route_handler(route: Any) -> None:
+        request = route.request
+        url = str(getattr(request, "url", ""))
+        rtype = str(getattr(request, "resource_type", ""))
+        if should_block_static_request(url, rtype):
+            await route.abort()
+            return
+        await route.fallback()
+
+    await page.route("**/*", _route_handler)
+    log.info("browser.static_asset_blocker_installed_on_page")
+
+    async def _uninstall() -> None:
+        await page.unroute("**/*", _route_handler)
 
     return _uninstall
 

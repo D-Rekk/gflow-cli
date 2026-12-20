@@ -94,6 +94,14 @@ from gflow_cli.browser_manager import (
     raise_if_sandbox_unavailable,
     window_position_args,
 )
+from gflow_cli.cdp_attach import (
+    close_cdp_resources,
+    connect_cdp_pages,
+    get_cdp_state,
+    pop_cdp_state,
+    resolve_cdp_endpoint,
+    set_cdp_state,
+)
 from gflow_cli.config import BrowserEngine
 from gflow_cli.diagnostics import IncidentRecorder, run_retention, validated_incidents_root
 from gflow_cli.errors import (
@@ -109,6 +117,7 @@ from gflow_cli.errors import (
 from gflow_cli.headless_launch import (
     extra_launch_args,
     install_static_asset_blocker,
+    install_static_asset_blocker_on_page,
     resolve_headless_identity,
 )
 from gflow_cli.profile_lease import ProfileLease
@@ -212,14 +221,17 @@ class FlowApiClient(CharacterSurface, AccountBootstrap):
         # acquire it and spirals into about:blank / TargetClosedError. Tear
         # down everything opened after the driver starts on any failure.
         try:
-            # issue #222 (macOS): pre-read the profile's Flow cookies BEFORE launching
-            # the headed context, so _ensure_context_session_cookie can seed them if the
-            # headed context can't decrypt the on-disk store. Must run pre-launch and
-            # pre-lease — the snapshot's fallback opens a headless context on the same
-            # profile, which would deadlock on the singleton lock once the headed
-            # context holds it. Once per client: relaunch() reuses this snapshot.
-            await self._preread_flow_session_cookies()
-            await self._enter_setup()
+            if self.settings.cdp_url:
+                await self._enter_cdp_setup()
+            else:
+                # issue #222 (macOS): pre-read the profile's Flow cookies BEFORE launching
+                # the headed context, so _ensure_context_session_cookie can seed them if the
+                # headed context can't decrypt the on-disk store. Must run pre-launch and
+                # pre-lease — the snapshot's fallback opens a headless context on the same
+                # profile, which would deadlock on the singleton lock once the headed
+                # context holds it. Once per client: relaunch() reuses this snapshot.
+                await self._preread_flow_session_cookies()
+                await self._enter_setup()
         except BaseException:
             await self._close_browser_resources(release_lease=True)
             raise
@@ -488,6 +500,34 @@ class FlowApiClient(CharacterSurface, AccountBootstrap):
                         exc.incident_ref = ref
                 raise
 
+    async def _enter_cdp_setup(self) -> None:
+        """Attach to an already-running local Chrome over CDP using isolated owned tabs."""
+        assert self._pw is not None
+        assert self.settings.cdp_url is not None
+        endpoint = resolve_cdp_endpoint(self.settings.cdp_url)
+        n = max(1, self.settings.concurrency)
+        set_cdp_state(self, None, [])
+        browser, context, owned_pages = await connect_cdp_pages(
+            self._pw,
+            endpoint,
+            count=n,
+            new_window=self.settings.cdp_new_window,
+        )
+        set_cdp_state(self, browser, owned_pages)
+        self._context = context
+        self._pages = list(owned_pages)
+        # Attach page-level recorder listeners ONLY to our owned tabs (never context-wide).
+        for pooled in self._pages:
+            self._attach_recorder_page(pooled)
+            if self.settings.block_static_assets:
+                await install_static_asset_blocker_on_page(pooled)
+        self._page_queue = asyncio.Queue[Page](maxsize=len(self._pages))
+        for p in self._pages:
+            self._page_queue.put_nowait(p)
+        self._page = self._pages[0]
+        await self._bootstrap_and_resolve_locale()
+        await self._setup_transport()
+
     async def _enter_setup(self) -> None:
         """Body of __aenter__ after the Playwright driver starts.
 
@@ -726,6 +766,44 @@ class FlowApiClient(CharacterSurface, AccountBootstrap):
             self._lease.release()
             self._lease = None
 
+    async def _close_context_or_cdp(self, close_result: list[bool]) -> BaseException | None:
+        """Close either the owned CDP tabs/connection or the launched persistent context."""
+        cdp_state = pop_cdp_state(self)
+        if cdp_state is not None:
+            owned_pages = list(cdp_state.owned_pages)
+            cdp_browser = cdp_state.browser
+
+            async def _close_cdp_recording() -> None:
+                await close_cdp_resources(owned_pages, cdp_browser)
+                close_result[0] = True
+
+            return await run_teardown_step(
+                _close_cdp_recording(),
+                timeout=CONTEXT_TEARDOWN_TIMEOUT_S,
+                owner="client",
+                step="cdp_close",
+            )
+        if self._context is None:
+            close_result[0] = True
+            return None
+        context = self._context
+
+        async def _close_context_recording() -> None:
+            close_result[0] = await close_context_bounded(context, owner="client")
+
+        cancelled = await run_teardown_step(
+            _close_context_recording(),
+            timeout=CONTEXT_TEARDOWN_TIMEOUT_S,
+            owner="client",
+            step="context_close",
+        )
+        if self.settings.har_path is not None:
+            try:
+                self.settings.har_path.chmod(0o600)
+            except OSError:
+                logger.warning("client.har_chmod_failed", exc_info=True)
+        return cancelled
+
     async def _close_browser_resources(self, *, release_lease: bool = True) -> None:
         """Close the BrowserContext and stop the Playwright driver, best-effort.
 
@@ -753,39 +831,7 @@ class FlowApiClient(CharacterSurface, AccountBootstrap):
         # "complete" (har-honesty contract, design §5.6).
         close_result = [False]
         try:
-            if self._context is not None:
-                # Bounded close + force-close fallback (issue #293) — shared
-                # with the transports' own-context teardowns via _engine.
-                context = self._context
-
-                async def _close_context_recording() -> None:
-                    close_result[0] = await close_context_bounded(context, owner="client")
-
-                cancelled = (
-                    await run_teardown_step(
-                        _close_context_recording(),
-                        timeout=CONTEXT_TEARDOWN_TIMEOUT_S,
-                        owner="client",
-                        step="context_close",
-                    )
-                    or cancelled
-                )
-                # HAR files hold live auth cookies/bearer tokens — higher
-                # sensitivity than the CDP lockfile the (now-removed) packaged
-                # CDP lifecycle used to harden in browser_manager.py. Playwright
-                # writes the HAR lazily on this close, so this is the earliest
-                # point the file exists; best-effort only (never fail teardown
-                # over a permission tweak). Belongs on the context-present path:
-                # a context was launched, so the HAR was written here.
-                if self.settings.har_path is not None:
-                    try:
-                        self.settings.har_path.chmod(0o600)
-                    except OSError:
-                        logger.warning("client.har_chmod_failed", exc_info=True)
-            else:
-                # No context was ever launched (metadata-only incidents):
-                # nothing to flush, so finalization state is trivially clean.
-                close_result[0] = True
+            cancelled = await self._close_context_or_cdp(close_result) or cancelled
             # Context close established the HAR state — finalize every staged
             # manifest now (design §6.2 step 8). Bounded + shielded like every
             # teardown step; finalize_all itself never raises, so it cannot
@@ -820,6 +866,7 @@ class FlowApiClient(CharacterSurface, AccountBootstrap):
             self._pages = []
             self._page_queue = None
             self._page = None
+            pop_cdp_state(self)
             self._context = None
             self._pw = None
             if release_lease:
@@ -851,6 +898,11 @@ class FlowApiClient(CharacterSurface, AccountBootstrap):
         Either way the lease stays held until ``__aexit__``.
         """
         async with self._relaunch_lock:
+            if get_cdp_state(self) is not None:
+                raise RelaunchFailed(
+                    "Cannot relaunch a CDP-attached Chrome browser. Restart Chrome manually "
+                    "or run without --cdp."
+                )
             if self._unusable:
                 raise RelaunchFailed("FlowApiClient is unusable after a failed browser relaunch")
             if unless_since is not None and self.relaunch_generation != unless_since:

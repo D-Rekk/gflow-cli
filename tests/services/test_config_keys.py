@@ -111,6 +111,7 @@ def test_every_key_that_can_hold_a_url_hides_its_credentials() -> None:
     assert {s.name for s in REGISTRY.values() if s.url} == {
         "GFLOW_CLI_LLM_BASE_URL",
         "GFLOW_CLI_STORAGE_URI",
+        "GFLOW_CLI_CDP_URL",
     }
 
 

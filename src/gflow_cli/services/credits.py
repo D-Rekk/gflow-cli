@@ -77,10 +77,14 @@ async def _fetch_once(meta: profile_store.ProfileMeta) -> dict[str, Any]:
     # profile's saved cookies BEFORE any FlowApiClient exists, because building one launches
     # Chrome; only when that fails does the browser load the app and read it (#1229).
     settings = get_settings()
-    if settings.wire_reads and (info := await _read_wire(meta, settings)) is not None:
+    if (
+        not settings.cdp_url
+        and settings.wire_reads
+        and (info := await _read_wire(meta, settings)) is not None
+    ):
         log.info("credits.read", profile=meta.name, source="wire")
         return _success(meta, info)
-    async with FlowApiClient(profile_dir=meta.profile_dir) as client:
+    async with FlowApiClient(profile_dir=meta.profile_dir, settings=settings) as client:
         info = await client.get_credits()
     log.info("credits.read", profile=meta.name, source="page")
     return _success(meta, info)

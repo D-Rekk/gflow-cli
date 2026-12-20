@@ -685,6 +685,23 @@ class Settings(BaseSettings):
             "Override via GFLOW_CLI_BLOCK_STATIC_ASSETS."
         ),
     )
+    cdp_url: str | None = Field(
+        default=None,
+        description=(
+            "Attach to an already-running local Chrome over CDP instead of launching an "
+            "isolated profile. Pass 'auto' to read Chrome's DevToolsActivePort file, a "
+            "path to a DevToolsActivePort file, or a loopback http(s)/ws(s) URL. "
+            "Override via GFLOW_CLI_CDP_URL."
+        ),
+    )
+    cdp_new_window: bool = Field(
+        default=True,
+        description=(
+            "When attaching via --cdp, open gflow's owned tabs in a dedicated separate "
+            "Chrome window so existing user tabs/windows stay untouched. "
+            "Override via GFLOW_CLI_CDP_NEW_WINDOW."
+        ),
+    )
     headless: bool = Field(
         default=False,
         description=(

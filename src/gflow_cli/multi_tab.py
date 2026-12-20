@@ -158,8 +158,8 @@ def resolve_tab_stagger_range(
 
 
 def multi_tab_visibility(settings: Settings) -> BrowserVisibility:
-    """Headless-first visibility for multi-tab runs; explicit ``headed`` overrides."""
-    if settings.browser_visibility == "headed":
+    """Headless-first visibility for multi-tab runs; explicit ``headed`` or CDP overrides."""
+    if settings.cdp_url or settings.browser_visibility == "headed":
         return BrowserVisibility.HEADED
     return BrowserVisibility.HEADLESS
 

@@ -16,6 +16,7 @@ from gflow_cli._cli_helpers import (
     run_with_handlers,
     spends_credits,
 )
+from gflow_cli.cdp_attach import cdp_options
 from gflow_cli.services.credits import inspect_all_profiles, inspect_profile
 
 console = Console()
@@ -90,6 +91,7 @@ def credits() -> None:
 
 @spends_credits(False)
 @credits.command("user")
+@cdp_options()
 @click.option("--profile", default=None, help="Profile name.")
 @click.option("--refresh", is_flag=True, help=_REFRESH_HELP)
 @output_format_option()

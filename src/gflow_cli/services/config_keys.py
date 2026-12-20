@@ -77,6 +77,8 @@ _SPECS: tuple[KeySpec, ...] = (
     _s("headless_mode"),
     _s("lean_browser"),
     _s("block_static_assets"),
+    _s("cdp_url", url=True),
+    _s("cdp_new_window"),
     _s("headless", deprecated_by="GFLOW_CLI_BROWSER_VISIBILITY"),
     _s("browser_window_position"),
     _s("locale"),

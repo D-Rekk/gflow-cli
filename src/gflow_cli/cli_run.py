@@ -40,6 +40,7 @@ from gflow_cli._cli_helpers import (
 from gflow_cli.api.client import FlowApiClient, validate_image_file
 from gflow_cli.api.dto import GeneratedImage
 from gflow_cli.api.transports import EXPERIMENTAL_TRANSPORTS
+from gflow_cli.cdp_attach import cdp_options
 from gflow_cli.config import get_settings, parse_jitter_range
 from gflow_cli.data.recorder import OperationRecorder
 from gflow_cli.data.repository import DataRepository
@@ -444,6 +445,7 @@ def _emit_run_result(
 @click.command("run")
 @browser_visibility_option()
 @headless_launch_options()
+@cdp_options()
 @tabs_option()
 @click.option(
     "--jitter",

@@ -77,6 +77,7 @@ from gflow_cli.api.image_upscale import TargetResolution, UpsampleImageRequest
 from gflow_cli.api.submit_policy import BrowserVisibility
 from gflow_cli.api.transports import transport_choices
 from gflow_cli.api.video import is_media_uuid
+from gflow_cli.cdp_attach import cdp_options
 from gflow_cli.cli_image_gemini import (
     provider_option,
     refuse_gemini_options,
@@ -690,6 +691,7 @@ _ui_mode_option = click.option(
 )
 @browser_visibility_option()
 @headless_launch_options()
+@cdp_options()
 @tabs_option()
 @click.argument("prompts", nargs=-1, required=False, callback=refuse_image_prompts)
 @click.option(
@@ -1382,6 +1384,7 @@ _BATCH_TITLE = "gflow-cli image batch"
 )
 @browser_visibility_option()
 @headless_launch_options()
+@cdp_options()
 @tabs_option()
 @click.argument(
     "manifest",
@@ -1556,6 +1559,7 @@ def batch(
 )
 @browser_visibility_option()
 @headless_launch_options()
+@cdp_options()
 @tabs_option()
 @click.argument("prompt", callback=refuse_image_prompts)
 @click.option(
