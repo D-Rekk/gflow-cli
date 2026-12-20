@@ -89,6 +89,13 @@ function buildTargetInfo(tab) {
   };
 }
 
+function firstAttachedTabId() {
+  for (const tabId of attachedTabs) {
+    if (ownedTabs.has(tabId)) return tabId;
+  }
+  return null;
+}
+
 async function getOwnedTabInfo(tabId) {
   try {
     const tab = await chrome.tabs.get(tabId);
@@ -246,9 +253,47 @@ async function handleBrowserCommand(msg) {
       case "Browser.getBrowserCommandLine":
         return sendResult(id, { arguments: [] }, replySessionId);
       case "Browser.setDownloadBehavior":
+      case "Browser.grantPermissions":
+      case "Browser.resetPermissions":
+      case "Browser.cancelDownload":
       case "Target.disposeBrowserContext":
       case "Runtime.runIfWaitingForDebugger":
         return sendResult(id, {}, replySessionId);
+      case "Storage.getCookies": {
+        const tabId = firstAttachedTabId();
+        if (tabId === null) {
+          return sendResult(id, { cookies: [] }, replySessionId);
+        }
+        let res = null;
+        try {
+          res = await chrome.debugger.sendCommand({ tabId }, "Storage.getCookies", {});
+        } catch {
+          try {
+            res = await chrome.debugger.sendCommand({ tabId }, "Network.getAllCookies", {});
+          } catch {
+            return sendResult(id, { cookies: [] }, replySessionId);
+          }
+        }
+        return sendResult(
+          id,
+          { cookies: Array.isArray(res && res.cookies) ? res.cookies : [] },
+          replySessionId,
+        );
+      }
+      case "Storage.setCookies": {
+        const cookies = Array.isArray(params && params.cookies) ? params.cookies : [];
+        if (cookies.length > 0) {
+          const tabId = firstAttachedTabId();
+          if (tabId !== null) {
+            try {
+              await chrome.debugger.sendCommand({ tabId }, "Storage.setCookies", { cookies });
+            } catch {
+              // Ignore benign Set-Cookie errors so page.request.get still succeeds.
+            }
+          }
+        }
+        return sendResult(id, {}, replySessionId);
+      }
       case "Target.getTargetInfo": {
         const reqTid = params && params.targetId;
         if (!reqTid || reqTid === "browser") {

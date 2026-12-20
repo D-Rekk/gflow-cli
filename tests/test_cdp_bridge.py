@@ -298,6 +298,31 @@ def test_real_playwright_connect_over_cdp_against_bridge() -> None:
                     }
                 )
             emit({"id": msg_id, **reply_extra, "result": {"targetId": tid}})
+        elif method == "Storage.getCookies":
+            state["get_cookies_calls"] = state.get("get_cookies_calls", 0) + 1
+            emit(
+                {
+                    "id": msg_id,
+                    **reply_extra,
+                    "result": {
+                        "cookies": [
+                            {
+                                "name": "SID",
+                                "value": "tok",
+                                "domain": ".google.com",
+                                "path": "/",
+                                "expires": -1,
+                                "size": 6,
+                                "httpOnly": True,
+                                "secure": True,
+                                "session": True,
+                            }
+                        ]
+                    },
+                }
+            )
+        elif method == "Storage.setCookies":
+            emit({"id": msg_id, **reply_extra, "result": {}})
         elif method == "Target.closeTarget":
             tid = params["targetId"]
             existed = tab_meta.pop(tid, None) is not None
@@ -327,6 +352,9 @@ def test_real_playwright_connect_over_cdp_against_bridge() -> None:
                 )
                 assert len(pages) == 2
                 assert len(context.pages) == 2
+                cookies = await context.cookies()
+                assert any(c["name"] == "SID" and c["domain"] == ".google.com" for c in cookies)
+                assert state.get("get_cookies_calls", 0) >= 1
                 for p in pages:
                     await p.close()
                 await browser.close()
