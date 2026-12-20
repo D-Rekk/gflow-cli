@@ -20,6 +20,7 @@ from urllib.parse import urlsplit
 import click
 import structlog
 
+from gflow_cli.cdp_bridge import extension_dir, read_live_bridge_endpoint
 from gflow_cli.config import reset_settings
 from gflow_cli.errors import ConfigurationError
 
@@ -31,9 +32,14 @@ log = structlog.get_logger(__name__)
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 _URL_SCHEMES: frozenset[str] = frozenset({"http", "https", "ws", "wss"})
 _REMOTE_DEBUG_HINT = (
-    "Enable remote debugging in Chrome (open chrome://inspect/#remote-debugging and turn on "
-    "debugging, or start Chrome with --remote-debugging-port=0), then retry with --cdp auto "
-    "or pass an explicit loopback URL (e.g. --cdp http://127.0.0.1:9222)."
+    "Install the zero-popup gflow CDP Bridge extension (`gflow cdp-bridge install`, then load "
+    f"{extension_dir()} in chrome://extensions), or enable remote debugging in "
+    "chrome://inspect/#remote-debugging and retry with --cdp auto."
+)
+_BRIDGE_OFFLINE_HINT = (
+    "Run `gflow cdp-bridge install`, load unpacked extension "
+    f"{extension_dir()} in Chrome (chrome://extensions -> Developer mode), and check "
+    "`gflow cdp-bridge status`."
 )
 
 
@@ -160,20 +166,36 @@ def _validate_loopback_cdp_url(url: str) -> str:
 
 
 def resolve_cdp_endpoint(cdp_spec: str) -> str:
-    """Resolve ``--cdp`` (``'auto'``, ``DevToolsActivePort`` path, or loopback URL)."""
+    """Resolve ``--cdp`` (``'bridge'``, ``'auto'``, ``DevToolsActivePort`` path, or URL)."""
     spec = cdp_spec.strip()
     if not spec:
         raise ConfigurationError(
             detail="--cdp value cannot be empty.",
             remediation_hint=_REMOTE_DEBUG_HINT,
         )
-    if spec.lower() == "auto":
+    low = spec.lower()
+    if low == "bridge":
+        live = read_live_bridge_endpoint()
+        if live is not None:
+            return live
+        raise ConfigurationError(
+            detail="gflow CDP Bridge extension is not connected.",
+            remediation_hint=_BRIDGE_OFFLINE_HINT,
+        )
+    if low == "auto":
+        live = read_live_bridge_endpoint()
+        if live is not None:
+            log.info("cdp.using_extension_bridge")
+            return live
         for candidate in default_devtools_port_files():
             if candidate.is_file():
                 return _parse_devtools_port_file(candidate)
         checked = ", ".join(str(p) for p in default_devtools_port_files())
         raise ConfigurationError(
-            detail=f"No Chrome DevToolsActivePort file found (checked: {checked}).",
+            detail=(
+                "gflow CDP Bridge extension is offline and no Chrome DevToolsActivePort file "
+                f"was found (checked: {checked})."
+            ),
             remediation_hint=_REMOTE_DEBUG_HINT,
         )
     if "://" in spec:
@@ -183,8 +205,8 @@ def resolve_cdp_endpoint(cdp_spec: str) -> str:
         return _parse_devtools_port_file(path)
     raise ConfigurationError(
         detail=(
-            f"Invalid --cdp value {spec!r}: expected 'auto', an existing DevToolsActivePort "
-            "file, or a loopback http(s)/ws(s) URL."
+            f"Invalid --cdp value {spec!r}: expected 'bridge', 'auto', an existing "
+            "DevToolsActivePort file, or a loopback http(s)/ws(s) URL."
         ),
         remediation_hint=_REMOTE_DEBUG_HINT,
     )
@@ -357,8 +379,9 @@ def cdp_options() -> Callable[[Any], Any]:
             callback=_apply_cdp_url,
             help=(
                 "Attach to an already-running local Chrome over CDP instead of launching "
-                "a separate profile. Pass 'auto' (reads DevToolsActivePort), a file path, "
-                "or a loopback http(s)/ws(s) URL. Overrides GFLOW_CLI_CDP_URL."
+                "a separate profile. Pass 'auto' (prefers the zero-popup MV3 extension "
+                "bridge, falls back to DevToolsActivePort), 'bridge', a file path, or a "
+                "loopback http(s)/ws(s) URL. Overrides GFLOW_CLI_CDP_URL."
             ),
         )(func)
 

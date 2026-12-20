@@ -34,6 +34,7 @@ from gflow_cli.cli_auth_upload_terms import accept_upload_terms as _accept_uploa
 from gflow_cli.cli_auth_upload_terms import is_interactive_terminal
 from gflow_cli.cli_cancel import cancel as _cancel_command
 from gflow_cli.cli_capabilities import capabilities as _capabilities_command
+from gflow_cli.cli_cdp_bridge import cdp_bridge as _cdp_bridge_group
 from gflow_cli.cli_character import character as _character_group
 from gflow_cli.cli_config import config as _config_group
 from gflow_cli.cli_credits import credits as _credits_group
@@ -887,6 +888,7 @@ main.add_command(_cancel_command)
 main.add_command(_audio_group)
 main.add_command(_voice_group)
 main.add_command(_capabilities_command)
+main.add_command(_cdp_bridge_group)
 main.add_command(_character_group)
 main.add_command(_config_group)
 main.add_command(_credits_group)

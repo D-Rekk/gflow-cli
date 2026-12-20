@@ -1,0 +1,20 @@
+{
+  "manifest_version": 3,
+  "name": "gflow CDP Bridge",
+  "version": "0.1.0",
+  "description": "Zero-popup Native Messaging + chrome.debugger CDP relay for gflow-cli.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA3nRXNaZjYF8SOnBXleJEiXa5YwTOgI/d2s4XGY9nIrdhbvToFrXCEDOO7B2EcjczAY7vJvAu3BXJviJgmj5hkWriCARwChPZ7BRuNzGFu/UMPSgMvPC4WMJM+K9NOKaFyxzzuQJqZXuhAC9fOZRJy964lOATO2nRuLWA9i7XeLS1EbR66B8VcAHscO19y6rNyCkvQBfsU9qBO5Bm/dEQ7Sh3QMWj8337Lv5TOL17zvlm1Aneyn/IqW60HV+OD/YekjMXSk0EOcXedzuOt5WqX5Hq7L6yUv09rF/XN1AgFC0++XU/ft5okEhXGSY1aRLNYy6yLE+y/owut9tGmdSd1QIDAQAB",
+  "permissions": [
+    "debugger",
+    "tabs",
+    "nativeMessaging",
+    "alarms"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "gflow CDP Bridge (click to reconnect)"
+  }
+}
