@@ -133,10 +133,21 @@ function forgetTab(tabId, { emitDetach = true, emitDestroy = true } = {}) {
   updateBadge();
 }
 
+async function emulateFocus(tabId) {
+  try {
+    await chrome.debugger.sendCommand({ tabId }, "Emulation.setFocusEmulationEnabled", {
+      enabled: true,
+    });
+  } catch {
+    // Non-fatal if tab detached or domain unavailable.
+  }
+}
+
 async function attachOwnedTab(tabId) {
   if (!attachedTabs.has(tabId)) {
     await chrome.debugger.attach({ tabId }, CDP_PROTOCOL_VERSION);
     attachedTabs.add(tabId);
+    await emulateFocus(tabId);
   }
   let sid = tabToSession.get(tabId);
   if (!sid) {
@@ -196,11 +207,30 @@ async function ensureWindowForCreate(url, newWindow) {
       active: false,
     });
   }
-  const win = await chrome.windows.create({
-    url: url || "about:blank",
-    focused: false,
-    type: "normal",
-  });
+  if (!newWindow) {
+    const wins = await chrome.windows.getAll({ windowTypes: ["normal"] });
+    if (wins && wins.length > 0) {
+      return await chrome.tabs.create({
+        windowId: wins[0].id,
+        url: url || "about:blank",
+        active: false,
+      });
+    }
+  }
+  let win;
+  try {
+    win = await chrome.windows.create({
+      url: url || "about:blank",
+      type: "normal",
+      state: "minimized",
+    });
+  } catch {
+    win = await chrome.windows.create({
+      url: url || "about:blank",
+      focused: false,
+      type: "normal",
+    });
+  }
   gflowWindowId = win.id;
   if (win.tabs && win.tabs.length > 0) {
     return win.tabs[0];
@@ -434,7 +464,7 @@ async function handleBrowserCommand(msg) {
         if (tabId === null || !ownedTabs.has(tabId)) {
           return sendError(id, -32000, `Unknown target: ${params.targetId}`, replySessionId);
         }
-        await chrome.tabs.update(tabId, { active: true });
+        await emulateFocus(tabId);
         return sendResult(id, {}, replySessionId);
       }
       default:
@@ -462,7 +492,7 @@ async function handleSessionCommand(msg) {
       return sendResult(id, {}, sessionId);
     }
     if (method === "Page.bringToFront") {
-      await chrome.tabs.update(tabId, { active: true });
+      await emulateFocus(tabId);
       return sendResult(id, {}, sessionId);
     }
     if (method === "Target.setAutoAttach" || method === "Runtime.runIfWaitingForDebugger") {

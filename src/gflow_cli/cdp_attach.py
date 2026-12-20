@@ -225,15 +225,10 @@ async def _create_pages_in_new_window(
         async with context.expect_page() as page_info:
             await cdp.send(
                 "Target.createTarget",
-                {"url": "about:blank", "newWindow": True},
+                {"url": "about:blank", "newWindow": True, "background": True},
             )
         first = await page_info.value
         pages.append(first)
-        # Bring the new window forward once so subsequent targets attach to the same window.
-        try:
-            await first.bring_to_front()
-        except Exception:  # noqa: BLE001 — non-fatal on headless/minimized window managers
-            log.debug("cdp.bring_to_front_skipped", exc_info=True)
         for _ in range(count - 1):
             async with context.expect_page() as next_info:
                 await cdp.send(

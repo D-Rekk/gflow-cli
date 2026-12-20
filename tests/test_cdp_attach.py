@@ -195,7 +195,7 @@ def test_connect_cdp_pages_uses_new_window_and_closes_only_owned_pages() -> None
         assert attached_ctx is context
         assert len(owned) == 3
         assert user_tab not in owned
-        assert owned[0].brought_to_front is True
+        assert owned[0].brought_to_front is False
         assert browser.session.detached is True
         create_params = [
             params
@@ -203,7 +203,7 @@ def test_connect_cdp_pages_uses_new_window_and_closes_only_owned_pages() -> None
             if method == "Target.createTarget"
         ]
         assert create_params == [
-            {"url": "about:blank", "newWindow": True},
+            {"url": "about:blank", "newWindow": True, "background": True},
             {"url": "about:blank", "newWindow": False, "background": True},
             {"url": "about:blank", "newWindow": False, "background": True},
         ]
