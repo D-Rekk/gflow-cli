@@ -294,3 +294,14 @@ def test_multi_tab_helpers_preserve_cdp_settings_and_report_headed() -> None:
     assert copied.cdp_url == "auto"
     assert copied.cdp_new_window is True
     assert copied.concurrency == 3
+
+
+def test_connect_cdp_pages_wraps_connection_error() -> None:
+    pw = MagicMock()
+    pw.chromium.connect_over_cdp = AsyncMock(side_effect=RuntimeError("ECONNREFUSED"))
+
+    async def _run() -> None:
+        with pytest.raises(ConfigurationError, match="Could not connect to Chrome CDP"):
+            await connect_cdp_pages(pw, "ws://127.0.0.1:9222/devtools/browser/1", count=1)
+
+    asyncio.run(_run())

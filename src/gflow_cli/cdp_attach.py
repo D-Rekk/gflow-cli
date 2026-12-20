@@ -263,7 +263,13 @@ async def connect_cdp_pages(
     Pre-existing user tabs and windows are never added to ``owned_pages`` and never modified.
     """
     n = max(1, count)
-    browser = await pw.chromium.connect_over_cdp(cdp_url, timeout=timeout_ms)
+    try:
+        browser = await pw.chromium.connect_over_cdp(cdp_url, timeout=timeout_ms)
+    except Exception as exc:
+        raise ConfigurationError(
+            detail=f"Could not connect to Chrome CDP at {cdp_url}: {exc}",
+            remediation_hint=_REMOTE_DEBUG_HINT,
+        ) from exc
     try:
         contexts = list(getattr(browser, "contexts", ()))
         if not contexts:
