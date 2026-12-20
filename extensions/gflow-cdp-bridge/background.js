@@ -16,6 +16,7 @@ const ownedTabs = new Set(); // Set<number>
 const attachedTabs = new Set(); // Set<number>
 const sessionToTab = new Map(); // Map<string, number>
 const tabToSession = new Map(); // Map<number, string>
+const childSessions = new Map(); // Map<string, number> (child OOPiF/worker sessionId -> tabId)
 const browserSessions = new Set(); // Set<string> from Target.attachToBrowserTarget
 let nextBrowserSessionSeq = 0;
 let gflowWindowId = null;
@@ -120,6 +121,9 @@ function forgetTab(tabId, { emitDetach = true, emitDestroy = true } = {}) {
     tabToSession.delete(tabId);
     sessionToTab.delete(sid);
   }
+  for (const [csid, ctab] of Array.from(childSessions.entries())) {
+    if (ctab === tabId) childSessions.delete(csid);
+  }
   const wasAttached = attachedTabs.delete(tabId);
   if (wasAttached && sid && emitDetach) {
     emitEvent("Target.detachedFromTarget", {
@@ -183,6 +187,7 @@ async function cleanupAllOwnedTabs() {
   autoAttach = false;
   discoverTargets = false;
   browserSessions.clear();
+  childSessions.clear();
   gflowWindowId = null;
   for (const tabId of ids) {
     await closeOwnedTab(tabId);
@@ -482,6 +487,31 @@ async function handleBrowserCommand(msg) {
 
 async function handleSessionCommand(msg) {
   const { id, method, params = {}, sessionId } = msg;
+  const childTabId = childSessions.get(sessionId);
+  if (childTabId !== undefined && ownedTabs.has(childTabId)) {
+    try {
+      if (method === "Target.setAutoAttach" || method === "Runtime.runIfWaitingForDebugger") {
+        try {
+          const res = await chrome.debugger.sendCommand(
+            { tabId: childTabId, sessionId },
+            method,
+            params,
+          );
+          return sendResult(id, res || {}, sessionId);
+        } catch {
+          return sendResult(id, {}, sessionId);
+        }
+      }
+      const res = await chrome.debugger.sendCommand(
+        { tabId: childTabId, sessionId },
+        method,
+        params,
+      );
+      return sendResult(id, res || {}, sessionId);
+    } catch (err) {
+      return sendError(id, -32000, err && err.message ? err.message : String(err), sessionId);
+    }
+  }
   const tabId = sessionToTab.get(sessionId);
   if (tabId === undefined || !ownedTabs.has(tabId)) {
     return sendError(id, -32001, `Session not found: ${sessionId}`, sessionId);
@@ -565,7 +595,13 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
   if (tabId === undefined || !ownedTabs.has(tabId)) return;
   const sid = tabToSession.get(tabId);
   if (!sid) return;
-  emitEvent(method, params || {}, sid);
+  if (method === "Target.attachedToTarget" && params && params.sessionId) {
+    childSessions.set(params.sessionId, tabId);
+  } else if (method === "Target.detachedFromTarget" && params && params.sessionId) {
+    childSessions.delete(params.sessionId);
+  }
+  const outSid = (source && source.sessionId) || sid;
+  emitEvent(method, params || {}, outSid);
 });
 
 chrome.debugger.onDetach.addListener((source) => {
